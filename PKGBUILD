@@ -1,14 +1,15 @@
 # Maintainer: Akshay Bapat <https://github.com/akshaybapat6365>
 pkgname=xps17-studio-audio
-pkgver=1.1.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc="7-stage AVX2/FMA + Rust Studio Speaker Audio DSP for any Omarchy machine + DMI-guarded Dell XPS 17 9720 (0AFF) FIR & rt1316 DKMS"
+pkgdesc="Studio Ultra v2.0: 64-bit AVX2/FMA + Rust DSP, 32,768-tap L/R mixed-phase FIR & 48 kHz LR4 rt1316 DKMS for Omarchy & Dell XPS 17 9720"
 arch=('x86_64')
 url="https://github.com/akshaybapat6365/xps17-studio-audio"
 license=('MIT' 'GPL-2.0-only')
 depends=('pipewire' 'wireplumber' 'python' 'bash')
 makedepends=('cargo' 'gcc' 'binutils')
 optdepends=(
+  'omastudio: native C++/Qt6 Omarchy Studio Audio desktop GUI console'
   'dkms: build optional Dell XPS 17 9720 rt1316-sdca hardware crossover module'
   'linux-headers: headers for optional rt1316-sdca DKMS module'
 )

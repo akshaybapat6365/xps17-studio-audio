@@ -93,7 +93,11 @@ if [[ -f "$DRIVER_DIR/dkms.conf" && -f "$DRIVER_DIR/snd-soc-rt1316-sdw.ko" ]]; t
 		echo "60000" > "$tmp/root/sys/class/hwmon/hwmon0/temp1_input"
 
 		# Link read-only real stock module into fake root so real modinfo verifies it
-		for stock_real in "/lib/modules/$kver/kernel/sound/soc/codecs/snd-soc-rt1316-sdw.ko"*; do
+		for stock_real in \
+			"/lib/modules/$kver/kernel/sound/soc/codecs/snd-soc-rt1316-sdw.ko"* \
+			/var/lib/dkms/*/original_module/"$kver"/*/snd-soc-rt1316-sdw.ko.zst \
+			/var/lib/dkms/*/original_module/"$kver"/*/snd-soc-rt1316-sdw.ko.xz \
+			/var/lib/dkms/*/original_module/"$kver"/*/snd-soc-rt1316-sdw.ko; do
 			if [[ -f "$stock_real" ]]; then
 				ln -s "$stock_real" "$tmp/root/lib/modules/$kver/kernel/sound/soc/codecs/$(basename "$stock_real")"
 				break

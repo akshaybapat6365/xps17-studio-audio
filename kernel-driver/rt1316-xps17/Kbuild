@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Out-of-tree / DKMS build for Dell XPS 17 9720 upgraded snd-soc-rt1316-sdw
+obj-m := snd-soc-rt1316-sdw.o
+snd-soc-rt1316-sdw-y := rt1316-sdw.o

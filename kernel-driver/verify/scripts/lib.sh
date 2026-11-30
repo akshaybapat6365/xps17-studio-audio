@@ -22,13 +22,13 @@ RUNS_DIR="${XPS17_RUNS_DIR:-$VERIFY_DIR/.runs}"
 EXPECTED_DMI_SKU="0AFF"
 DMI_SKU_PATH="${SYS_DMI_SKU:-${R}/sys/class/dmi/id/product_sku}"
 
-KVER="${XPS17_KVER:-7.2.15-1-omarchy}"
+KVER="${XPS17_KVER:-$(uname -r)}"
 MOD="snd_soc_rt1316_sdw"
 MOD_KO_BASE="snd-soc-rt1316-sdw"
 MOD_SYS="$R/sys/module/$MOD"
 
 DKMS_PKG_NAME="snd-soc-rt1316-sdw-xps17"
-DKMS_PKG_VER="7.2.15.2"
+DKMS_PKG_VER="7.2.15.3"
 DKMS_USR_SRC="$R/usr/src/${DKMS_PKG_NAME}-${DKMS_PKG_VER}"
 DKMS_TREE="$R/var/lib/dkms"
 

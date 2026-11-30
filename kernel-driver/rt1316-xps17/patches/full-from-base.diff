@@ -1,0 +1,1006 @@
+--- a/rt1316-sdw.c
++++ b/rt1316-sdw.c
+@@ -7,9 +7,13 @@
+ //
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/dmi.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/module.h>
+ #include <linux/regmap.h>
++#include <sound/control.h>
+ #include <sound/core.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -61,7 +65,7 @@
+ 	{ 0xd103, 0x00 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_FU21, RT1316_SDCA_CTL_FU_MUTE, CH_L), 0x01 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_FU21, RT1316_SDCA_CTL_FU_MUTE, CH_R), 0x01 },
+-	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_XU24, RT1316_SDCA_CTL_BYPASS, 0), 0x01 },
++	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_XU24, RT1316_SDCA_CTL_BYPASS, 0), 0x00 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE23, RT1316_SDCA_CTL_REQ_POWER_STATE, 0), 0x03 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE22, RT1316_SDCA_CTL_REQ_POWER_STATE, 0), 0x03 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE24, RT1316_SDCA_CTL_REQ_POWER_STATE, 0), 0x03 },
+@@ -170,8 +174,11 @@
+ 	case 0xc093:
+ 	case 0xc09d:
+ 	case 0xc0a3:
++	case RT1316_REG_BQ_CTRL_UPDATE:
+ 	case 0xc201:
++	case RT1316_REG_BQ_CTRL_ENABLE:
+ 	case 0xc427 ... 0xc428:
++	case RT1316_REG_HV_GAIN:
+ 	case 0xd102:
+ 		return true;
+ 	default:
+@@ -253,15 +260,267 @@
+ 	return 0;
+ }
+ 
+-static void rt1316_apply_bq_params(struct rt1316_sdw_priv *rt1316)
++static int rt1316_xps17_safe_write(struct rt1316_sdw_priv *rt1316,
++				   unsigned int reg, unsigned int val)
++{
++	if (rt1316_xps17_reg_is_forbidden(reg) ||
++	    !rt1316_xps17_reg_is_allowed_write(reg) ||
++	    !rt1316_xps17_write_val_is_safe(reg, val)) {
++		dev_err(&rt1316->sdw_slave->dev,
++			"%s: blocked unsafe register write %#x=%#x\n",
++			__func__, reg, val);
++		return -EPERM;
++	}
++
++	return regmap_write(rt1316->regmap, reg, val);
++}
++
++/*
++ * Write hardware gain registers directly to silicon bypassing regcache so
++ * unlocked values (0xC60F=0x05, 0xD002/0xD004=0xA9) can never be replayed
++ * from regcache_sync() across suspend/resume or bus resets.
++ */
++static int rt1316_xps17_safe_write_bypass(struct rt1316_sdw_priv *rt1316,
++					  unsigned int reg, unsigned int val)
++{
++	int ret;
++
++	lockdep_assert_held(&rt1316->init_lock);
++
++	if (rt1316_xps17_reg_is_forbidden(reg) ||
++	    !rt1316_xps17_reg_is_allowed_write(reg) ||
++	    !rt1316_xps17_write_val_is_safe(reg, val)) {
++		dev_err(&rt1316->sdw_slave->dev,
++			"%s: blocked unsafe bypass register write %#x=%#x\n",
++			__func__, reg, val);
++		return -EPERM;
++	}
++
++	regcache_cache_bypass(rt1316->regmap, true);
++	ret = regmap_write(rt1316->regmap, reg, val);
++	regcache_cache_bypass(rt1316->regmap, false);
++	return ret;
++}
++
++/*
++ * Apply P4 HV/digital gain targets in glitch-safe order:
++ *   - Unlocking (+9.0 dB HV): lower digital gain (0xD002/0xD004=0xA9) first,
++ *     then raise HV stage (0xC60F=0x05).
++ *   - Reverting (+6.6 dB stock): drop HV stage (0xC60F=0x01) first, then
++ *     restore stock digital gain (0xD002/0xD004=0xBF).
++ */
++static int rt1316_xps17_apply_guard_regs_locked(struct rt1316_sdw_priv *rt1316,
++						uint8_t c60f, uint8_t d002,
++						uint8_t d004)
++{
++	bool want_unlock = (c60f == RT1316_HV_GAIN_UNLOCKED);
++	int ret;
++
++	lockdep_assert_held(&rt1316->init_lock);
++
++	if (want_unlock) {
++		ret = rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_DIG_GAIN_L, d002);
++		if (ret < 0)
++			goto err_revert;
++		ret = rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_DIG_GAIN_R, d004);
++		if (ret < 0)
++			goto err_revert;
++		ret = rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_HV_GAIN, c60f);
++		if (ret < 0)
++			goto err_revert;
++		rt1316->guard_hw_unlocked = true;
++		return 0;
++	}
++
++	ret = rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_HV_GAIN,
++					     RT1316_HV_GAIN_STOCK);
++	if (ret < 0)
++		dev_err(&rt1316->sdw_slave->dev,
++			"%s: failed to revert 0xC60F to stock: %d\n", __func__, ret);
++	rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_DIG_GAIN_L,
++				       RT1316_DIG_GAIN_STOCK);
++	rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_DIG_GAIN_R,
++				       RT1316_DIG_GAIN_STOCK);
++	rt1316->guard_hw_unlocked = false;
++	return ret;
++
++err_revert:
++	dev_err(&rt1316->sdw_slave->dev,
++		"%s: guard unlock write failed (%d), reverting to stock\n",
++		__func__, ret);
++	rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_HV_GAIN,
++				       RT1316_HV_GAIN_STOCK);
++	rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_DIG_GAIN_L,
++				       RT1316_DIG_GAIN_STOCK);
++	rt1316_xps17_safe_write_bypass(rt1316, RT1316_REG_DIG_GAIN_R,
++				       RT1316_DIG_GAIN_STOCK);
++	rt1316->guard_hw_unlocked = false;
++	return ret;
++}
++
++static void rt1316_xps17_guard_timer_cb(struct timer_list *t)
++{
++	struct rt1316_sdw_priv *rt1316 =
++		timer_container_of(rt1316, t, guard_timer);
++	unsigned long flags;
++	bool expired;
++	u64 now_ms;
++
++	now_ms = ktime_to_ms(ktime_get());
++
++	spin_lock_irqsave(&rt1316->guard_lock, flags);
++	expired = rt1316_xps17_guard_tick(&rt1316->guard_state, now_ms);
++	if (!expired && rt1316->guard_state.unlocked &&
++	    rt1316->guard_state.expire_ms > now_ms) {
++		u64 rem_ms = rt1316->guard_state.expire_ms - now_ms;
++
++		mod_timer(&rt1316->guard_timer,
++			  jiffies + msecs_to_jiffies(rem_ms) + 1);
++	}
++	spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++	if (expired)
++		schedule_work(&rt1316->guard_revert_work);
++}
++
++static void rt1316_xps17_guard_revert_work_fn(struct work_struct *work)
++{
++	struct rt1316_sdw_priv *rt1316 =
++		container_of(work, struct rt1316_sdw_priv, guard_revert_work);
++	struct device *dev = &rt1316->sdw_slave->dev;
++	unsigned long flags;
++	uint8_t c60f, d002, d004;
++	bool want_unlock;
++	int pm_ret;
++
++	pm_ret = pm_runtime_get_if_active(dev);
++	if (pm_ret <= 0)
++		return;
++
++	scoped_guard(mutex, &rt1316->init_lock) {
++		if (rt1316->hw_init) {
++			spin_lock_irqsave(&rt1316->guard_lock, flags);
++			rt1316_xps17_guard_target_regs(&rt1316->guard_state,
++						       &c60f, &d002, &d004);
++			spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++			want_unlock = (c60f == RT1316_HV_GAIN_UNLOCKED);
++			if (want_unlock != rt1316->guard_hw_unlocked) {
++				rt1316_xps17_apply_guard_regs_locked(rt1316,
++								     c60f, d002, d004);
++				if (!want_unlock)
++					dev_dbg(dev,
++						"%s: deadman watchdog reverted amp gain to stock\n",
++						__func__);
++			}
++		}
++	}
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++}
++
++/*
++ * Sleeping helper (called outside init_lock and guard_lock) to force-lock
++ * the deadman gate, stop its watchdog timer, and immediately revert silicon
++ * back to stock gain if currently powered and unlocked.
++ */
++static void rt1316_xps17_guard_lock_and_revert(struct rt1316_sdw_priv *rt1316,
++					       bool clear_stream)
+ {
+-	unsigned int i, reg, data;
++	struct device *dev = &rt1316->sdw_slave->dev;
++	unsigned long flags;
++	int pm_ret;
++
++	spin_lock_irqsave(&rt1316->guard_lock, flags);
++	if (clear_stream)
++		rt1316_xps17_guard_set_stream_active(&rt1316->guard_state, false);
++	else
++		rt1316_xps17_guard_force_lock(&rt1316->guard_state);
++	spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++	timer_delete_sync(&rt1316->guard_timer);
++
++	pm_ret = pm_runtime_get_if_active(dev);
++	if (pm_ret <= 0)
++		return;
++
++	scoped_guard(mutex, &rt1316->init_lock) {
++		if (rt1316->hw_init && rt1316->guard_hw_unlocked)
++			rt1316_xps17_apply_guard_regs_locked(rt1316,
++							     RT1316_HV_GAIN_STOCK,
++							     RT1316_DIG_GAIN_STOCK,
++							     RT1316_DIG_GAIN_STOCK);
++	}
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++}
++
++static int rt1316_xps17_set_bq_enable_locked(struct rt1316_sdw_priv *rt1316,
++					     bool enable)
++{
++	unsigned int val = enable ? RT1316_BQ_ENABLE_BOTH : RT1316_BQ_DISABLE_ALL;
++	int ret;
++
++	lockdep_assert_held(&rt1316->init_lock);
++
++	ret = rt1316_xps17_safe_write(rt1316, RT1316_REG_BQ_CTRL_ENABLE, val);
++	if (ret < 0)
++		return ret;
++
++	return rt1316_xps17_safe_write(rt1316, RT1316_REG_BQ_CTRL_UPDATE,
++				       RT1316_BQ_UPDATE_PULSE);
++}
++
++static int rt1316_apply_bq_params(struct rt1316_sdw_priv *rt1316)
++{
++	const unsigned char *table;
++	unsigned int cnt, i, reg, data;
++	int ret;
++
++	lockdep_assert_held(&rt1316->init_lock);
++
++	if (rt1316->is_dell_0aff) {
++		table = rt1316_xps17_bq_profile_table(rt1316->bq_profile, &cnt);
++		if (!table || !cnt)
++			return -EINVAL;
++
++		for (i = 0; i < cnt; i += 3) {
++			reg = table[i] | (table[i + 1] << 8);
++			data = table[i + 2];
++			ret = rt1316_xps17_safe_write(rt1316, reg, data);
++			if (ret < 0) {
++				dev_err(&rt1316->sdw_slave->dev,
++					"%s: failed to write Dell 0AFF BQ param %#x: %d\n",
++					__func__, reg, ret);
++				return ret;
++			}
++		}
++
++		rt1316->bq_table_dirty = false;
++		dev_dbg(&rt1316->sdw_slave->dev,
++			"%s: applied %u Dell 0AFF BQ params (profile=%u)\n",
++			__func__, cnt / 3, (unsigned int)rt1316->bq_profile);
++		return 0;
++	}
+ 
+ 	for (i = 0; i < rt1316->bq_params_cnt; i += 3) {
+ 		reg = rt1316->bq_params[i] | (rt1316->bq_params[i + 1] << 8);
+ 		data = rt1316->bq_params[i + 2];
+-		regmap_write(rt1316->regmap, reg, data);
++		ret = regmap_write(rt1316->regmap, reg, data);
++		if (ret < 0) {
++			dev_err(&rt1316->sdw_slave->dev,
++				"%s: failed to write BQ param %#x: %d\n",
++				__func__, reg, ret);
++			return ret;
++		}
+ 	}
++
++	dev_dbg(&rt1316->sdw_slave->dev, "%s: applied %u BQ params\n",
++		__func__, rt1316->bq_params_cnt / 3);
++
++	return 0;
+ }
+ 
+ static int rt1316_io_init(struct device *dev, struct sdw_slave *slave)
+@@ -271,6 +530,8 @@
+ 	if (rt1316->hw_init)
+ 		return 0;
+ 
++	guard(mutex)(&rt1316->init_lock);
++
+ 	regcache_cache_only(rt1316->regmap, false);
+ 	if (rt1316->first_hw_init) {
+ 		regcache_cache_bypass(rt1316->regmap, true);
+@@ -292,6 +553,46 @@
+ 	regmap_multi_reg_write(rt1316->regmap, rt1316_blind_write,
+ 		ARRAY_SIZE(rt1316_blind_write));
+ 
++	/*
++	 * Dell XPS 17 9720 (0AFF): de-collide SoundWire IV-sense slot tags on
++	 * Amp 2 (link_id 2 -> 0xE4/0xF5, Amp 1 -> 0xA0/0xB1) so all 4 feedback
++	 * channels fit cleanly in aggregated IPC4 PCM capture.
++	 */
++	if (rt1316->is_dell_0aff && slave->bus) {
++		uint8_t iv_ch0, iv_ch1;
++
++		rt1316_xps17_iv_slot_tags(slave->bus->link_id, &iv_ch0, &iv_ch1);
++		rt1316_xps17_safe_write(rt1316, RT1316_REG_IV_SLOT_CH0, iv_ch0);
++		rt1316_xps17_safe_write(rt1316, RT1316_REG_IV_SLOT_CH1, iv_ch1);
++	}
++
++	/*
++	 * The amplifier may have been reset or powered off since the BQ params
++	 * were last written, so apply them on every initialization once the
++	 * component probe has read them (or immediately on Dell 0AFF).
++	 */
++	if (rt1316->is_dell_0aff || rt1316->bq_params_cnt)
++		rt1316_apply_bq_params(rt1316);
++
++	/* Restore active crossover if an amp re-attaches mid-stream */
++	if (rt1316->is_dell_0aff && rt1316->classd_on && rt1316->bq_xover_enable)
++		rt1316_xps17_set_bq_enable_locked(rt1316, true);
++
++	/*
++	 * Software reset + blind_write just returned silicon gain registers to
++	 * safe stock defaults (0xC60F=0x01, 0xD002/0xD004=0xBF); synchronize
++	 * the deadman guard state machine accordingly.
++	 */
++	if (rt1316->is_dell_0aff) {
++		unsigned long flags;
++
++		rt1316->guard_hw_unlocked = false;
++		spin_lock_irqsave(&rt1316->guard_lock, flags);
++		rt1316_xps17_guard_force_lock(&rt1316->guard_state);
++		spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++		timer_delete(&rt1316->guard_timer);
++	}
++
+ 	if (rt1316->first_hw_init) {
+ 		regcache_cache_bypass(rt1316->regmap, false);
+ 		regcache_mark_dirty(rt1316->regmap);
+@@ -336,6 +637,21 @@
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
++		scoped_guard(mutex, &rt1316->init_lock) {
++			unsigned long flags;
++
++			rt1316->classd_on = true;
++			if (rt1316->is_dell_0aff) {
++				spin_lock_irqsave(&rt1316->guard_lock, flags);
++				rt1316_xps17_guard_set_stream_active(&rt1316->guard_state, true);
++				spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++				if (rt1316->bq_table_dirty)
++					rt1316_apply_bq_params(rt1316);
++				rt1316_xps17_set_bq_enable_locked(rt1316,
++								  rt1316->bq_xover_enable);
++			}
++		}
+ 		regmap_write(rt1316->regmap,
+ 			SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE23,
+ 				RT1316_SDCA_CTL_REQ_POWER_STATE, 0),
+@@ -350,6 +666,8 @@
+ 				ps0);
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
++		if (rt1316->is_dell_0aff)
++			rt1316_xps17_guard_lock_and_revert(rt1316, true);
+ 		regmap_write(rt1316->regmap,
+ 			SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE23,
+ 				RT1316_SDCA_CTL_REQ_POWER_STATE, 0),
+@@ -362,6 +680,11 @@
+ 			SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE22,
+ 				RT1316_SDCA_CTL_REQ_POWER_STATE, 0),
+ 				ps3);
++		scoped_guard(mutex, &rt1316->init_lock) {
++			rt1316->classd_on = false;
++			if (rt1316->is_dell_0aff)
++				rt1316_xps17_set_bq_enable_locked(rt1316, false);
++		}
+ 		break;
+ 
+ 	default:
+@@ -445,6 +768,300 @@
+ 	SOC_ENUM("DAC Output Vol Control", rt1316_dac_vol_ctl_enum),
+ };
+ 
++static const char * const rt1316_xps17_bq_profile_texts[] = {
++	"Stock Dell",
++	"Precision 48kHz LR2/BW2",
++};
++static_assert(ARRAY_SIZE(rt1316_xps17_bq_profile_texts) == RT1316_BQ_PROFILE_COUNT);
++
++static SOC_ENUM_SINGLE_EXT_DECL(rt1316_xps17_bq_profile_enum,
++				rt1316_xps17_bq_profile_texts);
++
++static int rt1316_xps17_bq_xover_get(struct snd_kcontrol *kcontrol,
++				     struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	struct device *dev = &rt1316->sdw_slave->dev;
++	unsigned int val = 0;
++	int pm_ret, ret;
++
++	pm_ret = pm_runtime_get_if_active(dev);
++
++	scoped_guard(mutex, &rt1316->init_lock) {
++		if (pm_ret > 0 && rt1316->hw_init && rt1316->classd_on) {
++			ret = regmap_read(rt1316->regmap,
++					  RT1316_REG_BQ_CTRL_ENABLE, &val);
++			if (ret == 0)
++				ucontrol->value.integer.value[0] =
++					((val & RT1316_BQ_ENABLE_BOTH) ==
++					 RT1316_BQ_ENABLE_BOTH) ? 1 : 0;
++			else
++				ucontrol->value.integer.value[0] =
++					rt1316->bq_xover_enable ? 1 : 0;
++		} else {
++			ucontrol->value.integer.value[0] =
++				rt1316->bq_xover_enable ? 1 : 0;
++		}
++	}
++
++	if (pm_ret > 0) {
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_put_autosuspend(dev);
++	}
++
++	return 0;
++}
++
++static int rt1316_xps17_bq_xover_put(struct snd_kcontrol *kcontrol,
++				     struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	struct device *dev = &rt1316->sdw_slave->dev;
++	long raw = ucontrol->value.integer.value[0];
++	bool enable, changed;
++	int pm_ret, ret = 0;
++
++	if (raw < 0 || raw > 1)
++		return -EINVAL;
++	enable = !!raw;
++
++	pm_ret = pm_runtime_get_if_active(dev);
++
++	scoped_guard(mutex, &rt1316->init_lock) {
++		changed = (rt1316->bq_xover_enable != enable);
++		rt1316->bq_xover_enable = enable;
++		if (pm_ret > 0 && rt1316->hw_init && rt1316->classd_on)
++			ret = rt1316_xps17_set_bq_enable_locked(rt1316, enable);
++	}
++
++	if (pm_ret > 0) {
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_put_autosuspend(dev);
++	}
++
++	if (ret < 0)
++		return ret;
++	return changed ? 1 : 0;
++}
++
++static int rt1316_xps17_bq_profile_get(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&rt1316->init_lock);
++	ucontrol->value.enumerated.item[0] = (unsigned int)rt1316->bq_profile;
++	return 0;
++}
++
++static int rt1316_xps17_bq_profile_put(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	struct device *dev = &rt1316->sdw_slave->dev;
++	unsigned int item = ucontrol->value.enumerated.item[0];
++	enum rt1316_xps17_bq_profile profile;
++	bool was_active, changed;
++	int pm_ret, ret = 0;
++
++	if (item >= RT1316_BQ_PROFILE_COUNT)
++		return -EINVAL;
++	profile = (enum rt1316_xps17_bq_profile)item;
++
++	pm_ret = pm_runtime_get_if_active(dev);
++
++	scoped_guard(mutex, &rt1316->init_lock) {
++		changed = (rt1316->bq_profile != profile);
++		if (changed) {
++			rt1316->bq_profile = profile;
++			if (pm_ret > 0 && rt1316->hw_init) {
++				was_active = rt1316->classd_on &&
++					     rt1316->bq_xover_enable;
++				ret = rt1316_xps17_set_bq_enable_locked(rt1316, false);
++				if (ret == 0)
++					ret = rt1316_apply_bq_params(rt1316);
++				if (ret == 0 && was_active)
++					ret = rt1316_xps17_set_bq_enable_locked(rt1316, true);
++			} else {
++				rt1316->bq_table_dirty = true;
++			}
++		}
++	}
++
++	if (pm_ret > 0) {
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_put_autosuspend(dev);
++	}
++
++	if (ret < 0)
++		return ret;
++	return changed ? 1 : 0;
++}
++
++static int rt1316_xps17_guard_unlock_info(struct snd_kcontrol *kcontrol,
++					  struct snd_ctl_elem_info *uinfo)
++{
++#if BITS_PER_LONG >= 64
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = 0xFFFFFFFFL;
++#else
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER64;
++	uinfo->count = 1;
++	uinfo->value.integer64.min = 0;
++	uinfo->value.integer64.max = 0xFFFFFFFFLL;
++#endif
++	return 0;
++}
++
++static bool rt1316_xps17_guard_poll_unlocked(struct rt1316_sdw_priv *rt1316)
++{
++	unsigned long flags;
++	bool expired, unlocked;
++	u64 now_ms;
++
++	now_ms = ktime_to_ms(ktime_get());
++	spin_lock_irqsave(&rt1316->guard_lock, flags);
++	expired = rt1316_xps17_guard_tick(&rt1316->guard_state, now_ms);
++	unlocked = rt1316->guard_state.unlocked;
++	spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++	if (expired)
++		schedule_work(&rt1316->guard_revert_work);
++
++	return unlocked;
++}
++
++static int rt1316_xps17_guard_unlock_get(struct snd_kcontrol *kcontrol,
++					 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	bool unlocked = rt1316_xps17_guard_poll_unlocked(rt1316);
++
++#if BITS_PER_LONG >= 64
++	ucontrol->value.integer.value[0] = unlocked ? 1 : 0;
++#else
++	ucontrol->value.integer64.value[0] = unlocked ? 1 : 0;
++#endif
++	return 0;
++}
++
++static int rt1316_xps17_guard_active_get(struct snd_kcontrol *kcontrol,
++					 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] =
++		rt1316_xps17_guard_poll_unlocked(rt1316) ? 1 : 0;
++	return 0;
++}
++
++static int rt1316_xps17_guard_unlock_put(struct snd_kcontrol *kcontrol,
++					 struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	struct device *dev = &rt1316->sdw_slave->dev;
++	unsigned long flags;
++	uint8_t c60f, d002, d004;
++	bool was_unlocked, now_unlocked;
++	u64 raw_val, now_ms;
++	int pm_ret, ret = 0;
++
++#if BITS_PER_LONG >= 64
++	if (ucontrol->value.integer.value[0] < 0 ||
++	    ucontrol->value.integer.value[0] > 0xFFFFFFFFL)
++		return -EINVAL;
++	raw_val = (u64)ucontrol->value.integer.value[0];
++#else
++	if (ucontrol->value.integer64.value[0] < 0 ||
++	    ucontrol->value.integer64.value[0] > 0xFFFFFFFFLL)
++		return -EINVAL;
++	raw_val = (u64)ucontrol->value.integer64.value[0];
++#endif
++
++	pm_ret = pm_runtime_get_if_active(dev);
++	now_ms = ktime_to_ms(ktime_get());
++
++	scoped_guard(mutex, &rt1316->init_lock) {
++		bool hw_ready = (pm_ret > 0 && rt1316->hw_init);
++
++		spin_lock_irqsave(&rt1316->guard_lock, flags);
++		was_unlocked = rt1316->guard_state.unlocked;
++		if (raw_val == RT1316_XPS17_GUARD_MAGIC && hw_ready) {
++			now_unlocked = rt1316_xps17_guard_kick(&rt1316->guard_state,
++							       (uint32_t)raw_val,
++							       now_ms);
++			if (now_unlocked)
++				mod_timer(&rt1316->guard_timer,
++					  jiffies + msecs_to_jiffies(RT1316_XPS17_GUARD_TIMEOUT_MS) + 1);
++		} else {
++			rt1316_xps17_guard_force_lock(&rt1316->guard_state);
++			now_unlocked = false;
++		}
++		rt1316_xps17_guard_target_regs(&rt1316->guard_state,
++					       &c60f, &d002, &d004);
++		spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++		if (!now_unlocked)
++			timer_delete(&rt1316->guard_timer);
++
++		if (hw_ready && (now_unlocked != rt1316->guard_hw_unlocked)) {
++			ret = rt1316_xps17_apply_guard_regs_locked(rt1316,
++								   c60f, d002, d004);
++			if (ret < 0 && now_unlocked) {
++				spin_lock_irqsave(&rt1316->guard_lock, flags);
++				rt1316_xps17_guard_force_lock(&rt1316->guard_state);
++				spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++				timer_delete(&rt1316->guard_timer);
++				now_unlocked = false;
++			}
++		}
++	}
++
++	if (pm_ret > 0) {
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_put_autosuspend(dev);
++	}
++
++	if (ret < 0)
++		return ret;
++	return (now_unlocked != was_unlocked) ? 1 : 0;
++}
++
++static const struct snd_kcontrol_new rt1316_xps17_controls[] = {
++	SOC_SINGLE_BOOL_EXT("BQ Crossover Switch", 0,
++			    rt1316_xps17_bq_xover_get,
++			    rt1316_xps17_bq_xover_put),
++	SOC_ENUM_EXT("BQ Crossover Profile", rt1316_xps17_bq_profile_enum,
++		     rt1316_xps17_bq_profile_get,
++		     rt1316_xps17_bq_profile_put),
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Guard Drive Unlock",
++		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
++			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
++		.info = rt1316_xps17_guard_unlock_info,
++		.get = rt1316_xps17_guard_unlock_get,
++		.put = rt1316_xps17_guard_unlock_put,
++	},
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Guard Drive Active",
++		.access = SNDRV_CTL_ELEM_ACCESS_READ |
++			  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
++		.info = snd_soc_info_bool_ext,
++		.get = rt1316_xps17_guard_active_get,
++	},
++};
++
+ static const struct snd_kcontrol_new rt1316_sto_dac =
+ 	SOC_DAPM_DOUBLE_R("Switch",
+ 		SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_FU21, RT1316_SDCA_CTL_FU_MUTE, CH_L),
+@@ -500,6 +1117,13 @@
+ static void rt1316_sdw_shutdown(struct snd_pcm_substream *substream,
+ 				struct snd_soc_dai *dai)
+ {
++	struct rt1316_sdw_priv *rt1316 =
++		snd_soc_component_get_drvdata(dai->component);
++
++	if (rt1316 && rt1316->is_dell_0aff &&
++	    substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rt1316_xps17_guard_lock_and_revert(rt1316, true);
++
+ 	snd_soc_dai_set_dma_data(dai, substream, NULL);
+ }
+ 
+@@ -539,6 +1163,15 @@
+ 		return retval;
+ 	}
+ 
++	if (rt1316->is_dell_0aff &&
++	    substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&rt1316->guard_lock, flags);
++		rt1316_xps17_guard_set_stream_active(&rt1316->guard_state, true);
++		spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -569,42 +1202,90 @@
+ 
+ static int rt1316_sdw_parse_dt(struct rt1316_sdw_priv *rt1316, struct device *dev)
+ {
+-	int ret = 0;
++	unsigned char *params;
++	u32 cnt = 0;
++	int ret;
+ 
+-	device_property_read_u32(dev, "realtek,bq-params-cnt", &rt1316->bq_params_cnt);
+-	if (rt1316->bq_params_cnt) {
+-		rt1316->bq_params = devm_kzalloc(dev, rt1316->bq_params_cnt, GFP_KERNEL);
+-		if (!rt1316->bq_params) {
+-			dev_err(dev, "%s: Could not allocate bq_params memory\n", __func__);
+-			ret = -ENOMEM;
+-		} else {
+-			ret = device_property_read_u8_array(dev, "realtek,bq-params", rt1316->bq_params, rt1316->bq_params_cnt);
+-			if (ret < 0)
+-				dev_err(dev, "%s: Could not read list of realtek,bq-params\n", __func__);
+-		}
++	lockdep_assert_held(&rt1316->init_lock);
++
++	/* nothing is applied until this card's properties are read completely */
++	rt1316->bq_params_cnt = 0;
++
++	device_property_read_u32(dev, "realtek,bq-params-cnt", &cnt);
++	if (!cnt)
++		return 0;
++
++	if (cnt % 3) {
++		dev_err(dev, "%s: realtek,bq-params-cnt %u is not a multiple of 3\n",
++			__func__, cnt);
++		return -EINVAL;
+ 	}
+ 
+-	dev_dbg(dev, "bq_params_cnt=%d\n", rt1316->bq_params_cnt);
+-	return ret;
++	/* reuse the buffer of an earlier card probe instead of adding one */
++	params = devm_krealloc(dev, rt1316->bq_params, cnt, GFP_KERNEL);
++	if (!params) {
++		dev_err(dev, "%s: Could not allocate bq_params memory\n", __func__);
++		return -ENOMEM;
++	}
++	rt1316->bq_params = params;
++
++	ret = device_property_read_u8_array(dev, "realtek,bq-params", params, cnt);
++	if (ret < 0) {
++		dev_err(dev, "%s: Could not read list of realtek,bq-params\n", __func__);
++		return ret;
++	}
++
++	rt1316->bq_params_cnt = cnt;
++	dev_dbg(dev, "bq_params_cnt=%u\n", cnt);
++	return 0;
+ }
+ 
+ static int rt1316_sdw_component_probe(struct snd_soc_component *component)
+ {
+ 	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	bool initialized;
+ 	int ret;
+ 
+ 	rt1316->component = component;
+-	rt1316_sdw_parse_dt(rt1316, &rt1316->sdw_slave->dev);
+ 
+-	if (!rt1316->first_hw_init)
++	if (rt1316->is_dell_0aff) {
++		ret = snd_soc_add_component_controls(component,
++						     rt1316_xps17_controls,
++						     ARRAY_SIZE(rt1316_xps17_controls));
++		if (ret < 0)
++			return ret;
++	}
++
++	/*
++	 * The machine driver attaches the BQ params to the device just before
++	 * the card probes, so they cannot be read any earlier. Read them under
++	 * init_lock: if the amplifier has not been initialized yet,
++	 * rt1316_io_init() will see them and apply them; otherwise apply them
++	 * here.
++	 */
++	scoped_guard(mutex, &rt1316->init_lock) {
++		rt1316_sdw_parse_dt(rt1316, &rt1316->sdw_slave->dev);
++		initialized = rt1316->first_hw_init;
++	}
++
++	if (!initialized)
+ 		return 0;
+ 
+-	ret = pm_runtime_resume(component->dev);
++	ret = pm_runtime_resume_and_get(component->dev);
+ 	if (ret < 0 && ret != -EACCES)
+ 		return ret;
+ 
+-	/* apply BQ params */
+-	rt1316_apply_bq_params(rt1316);
++	/* if the amplifier is not attached, rt1316_io_init() applies them */
++	scoped_guard(mutex, &rt1316->init_lock) {
++		if (rt1316->hw_init &&
++		    (rt1316->is_dell_0aff || rt1316->bq_params_cnt))
++			rt1316_apply_bq_params(rt1316);
++	}
++
++	if (ret >= 0) {
++		pm_runtime_mark_last_busy(component->dev);
++		pm_runtime_put_autosuspend(component->dev);
++	}
+ 
+ 	return 0;
+ }
+@@ -666,6 +1347,19 @@
+ 	rt1316->sdw_slave = slave;
+ 	rt1316->regmap = regmap;
+ 
++	ret = devm_mutex_init(dev, &rt1316->init_lock);
++	if (ret)
++		return ret;
++
++	rt1316->is_dell_0aff = dmi_match(DMI_PRODUCT_SKU, RT1316_XPS17_DMI_SKU);
++	rt1316->bq_xover_enable = rt1316->is_dell_0aff;
++	rt1316->bq_profile = RT1316_BQ_PROFILE_STOCK_DELL;
++
++	spin_lock_init(&rt1316->guard_lock);
++	rt1316_xps17_guard_init(&rt1316->guard_state);
++	timer_setup(&rt1316->guard_timer, rt1316_xps17_guard_timer_cb, 0);
++	INIT_WORK(&rt1316->guard_revert_work, rt1316_xps17_guard_revert_work_fn);
++
+ 	regcache_cache_only(rt1316->regmap, true);
+ 
+ 	/*
+@@ -717,6 +1411,33 @@
+ 
+ static void rt1316_sdw_remove(struct sdw_slave *slave)
+ {
++	struct rt1316_sdw_priv *rt1316 = dev_get_drvdata(&slave->dev);
++
++	if (rt1316) {
++		unsigned long flags;
++		int pm_ret;
++
++		spin_lock_irqsave(&rt1316->guard_lock, flags);
++		rt1316_xps17_guard_set_suspended(&rt1316->guard_state, true);
++		rt1316_xps17_guard_set_stream_active(&rt1316->guard_state, false);
++		spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++		timer_delete_sync(&rt1316->guard_timer);
++		cancel_work_sync(&rt1316->guard_revert_work);
++
++		pm_ret = pm_runtime_get_if_active(&slave->dev);
++		if (pm_ret > 0) {
++			scoped_guard(mutex, &rt1316->init_lock) {
++				if (rt1316->hw_init && rt1316->guard_hw_unlocked)
++					rt1316_xps17_apply_guard_regs_locked(rt1316,
++									     RT1316_HV_GAIN_STOCK,
++									     RT1316_DIG_GAIN_STOCK,
++									     RT1316_DIG_GAIN_STOCK);
++			}
++			pm_runtime_put_noidle(&slave->dev);
++		}
++	}
++
+ 	pm_runtime_disable(&slave->dev);
+ }
+ 
+@@ -729,10 +1450,29 @@
+ static int rt1316_dev_suspend(struct device *dev)
+ {
+ 	struct rt1316_sdw_priv *rt1316 = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&rt1316->guard_lock, flags);
++	rt1316_xps17_guard_set_suspended(&rt1316->guard_state, true);
++	spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
++	timer_delete_sync(&rt1316->guard_timer);
++	cancel_work_sync(&rt1316->guard_revert_work);
++
++	guard(mutex)(&rt1316->init_lock);
+ 
+ 	if (!rt1316->hw_init)
+ 		return 0;
+ 
++	if (rt1316->is_dell_0aff) {
++		if (rt1316->guard_hw_unlocked)
++			rt1316_xps17_apply_guard_regs_locked(rt1316,
++							     RT1316_HV_GAIN_STOCK,
++							     RT1316_DIG_GAIN_STOCK,
++							     RT1316_DIG_GAIN_STOCK);
++		rt1316_xps17_set_bq_enable_locked(rt1316, false);
++	}
++
+ 	regcache_cache_only(rt1316->regmap, true);
+ 
+ 	return 0;
+@@ -744,10 +1484,15 @@
+ {
+ 	struct sdw_slave *slave = dev_to_sdw_dev(dev);
+ 	struct rt1316_sdw_priv *rt1316 = dev_get_drvdata(dev);
++	unsigned long flags;
+ 	int ret;
+ 
+-	if (!rt1316->first_hw_init)
++	if (!rt1316->first_hw_init) {
++		spin_lock_irqsave(&rt1316->guard_lock, flags);
++		rt1316_xps17_guard_set_suspended(&rt1316->guard_state, false);
++		spin_unlock_irqrestore(&rt1316->guard_lock, flags);
+ 		return 0;
++	}
+ 
+ 	ret = sdw_slave_wait_for_init(slave, RT1316_PROBE_TIMEOUT);
+ 	if (ret) {
+@@ -763,6 +1508,17 @@
+ 		return ret;
+ 	}
+ 
++	if (rt1316->is_dell_0aff) {
++		scoped_guard(mutex, &rt1316->init_lock) {
++			if (rt1316->hw_init && rt1316->bq_table_dirty)
++				rt1316_apply_bq_params(rt1316);
++		}
++	}
++
++	spin_lock_irqsave(&rt1316->guard_lock, flags);
++	rt1316_xps17_guard_set_suspended(&rt1316->guard_state, false);
++	spin_unlock_irqrestore(&rt1316->guard_lock, flags);
++
+ 	return 0;
+ }
+ 
+--- a/rt1316-sdw.h
++++ b/rt1316-sdw.h
+@@ -8,11 +8,16 @@
+ #ifndef __RT1316_SDW_H__
+ #define __RT1316_SDW_H__
+ 
++#include <linux/mutex.h>
+ #include <linux/regmap.h>
++#include <linux/spinlock.h>
++#include <linux/timer.h>
++#include <linux/workqueue.h>
+ #include <linux/soundwire/sdw.h>
+ #include <linux/soundwire/sdw_type.h>
+ #include <linux/soundwire/sdw_registers.h>
+ #include <sound/soc.h>
++#include "rt1316-xps17-policy.h"
+ 
+ /* RT1316 SDCA Control - function number */
+ #define FUNC_NUM_SMART_AMP 0x04
+@@ -45,8 +50,19 @@
+ 	struct sdw_bus_params params;
+ 	bool hw_init;
+ 	bool first_hw_init;
++	struct mutex init_lock; /* serializes io_init and the BQ params */
+ 	unsigned char *bq_params;
+ 	unsigned int bq_params_cnt;
++	bool is_dell_0aff;
++	bool bq_xover_enable;
++	bool bq_table_dirty;
++	bool classd_on;
++	enum rt1316_xps17_bq_profile bq_profile;
++	spinlock_t guard_lock; /* leaf lock protecting guard_state & guard_timer */
++	struct rt1316_xps17_guard_state guard_state;
++	struct timer_list guard_timer;
++	struct work_struct guard_revert_work;
++	bool guard_hw_unlocked; /* protected by init_lock */
+ };
+ 
+ #endif /* __RT1316_SDW_H__ */

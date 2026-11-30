@@ -5,7 +5,9 @@
 [![Hardware: Dell XPS 17 9720 (0AFF)](https://img.shields.io/badge/Dell_XPS_17_9720-DMI_0AFF_Calibrated_%2B_DKMS-007DB8.svg)](#why-stock-linux-audio-on-the-xps-17-9720-sounds-broken)
 [![License: MIT / GPL-2.0-only](https://img.shields.io/badge/License-MIT_%2F_GPL--2.0--only-blue.svg)](LICENSE)
 
-**A studio-grade, zero-allocation x86-64 `AVX2/FMA` assembly + Rust real-time speaker mastering engine (`0.89%` E-core CPU) with 4096-tap minimum-phase FIR room/speaker correction, live `ISO 226:2023` equal-loudness tracking, and Klippel nonlinear excursion protection — featuring 1-command auto-detecting installation for ANY Omarchy Linux PC (`--portable`) plus DMI-guarded silicon crossover (`rt1316-sdca` DKMS `0xC202=0xC0`) for the Dell XPS 17 9720 (`SKU 0AFF`).**
+**Studio Ultra v2.0 — A zero-allocation 64-bit x86-64 `AVX2/FMA` assembly + Rust real-time speaker mastering engine with `32,768`-tap true-stereo (`h_L != h_R`) mixed-phase FIR room/speaker calibration, `512`-tap linear-phase 5-band dynamic EQ, `48 kHz` Hilbert analytic-signal harmonic bass, `192 kHz` nonlinear Klippel + thermal excursion protection, `151.8 µs` nearfield `BACCH/FDTR` crosstalk cancellation, `8x` (`384 kHz`) `ADAA2` true-peak limiting, and `rt1316-sdca` DKMS `7.2.15.3` true `48 kHz LR4` silicon crossover + `SOF IPC4` `20 Hz` DC fence for the Dell XPS 17 9720 (`SKU 0AFF`) and any Omarchy Linux PC (`--portable`).**
+
+> **Native Desktop GUI Companion:** Pair with **[`omastudio` (Studio Audio)](https://github.com/akshaybapat6365/omastudio)**—a native C++17 / Qt 6 Quick Omarchy desktop console featuring 60 fps Aurora/Mirror/Lissajous visualizations, an interactive draggable 2.5D XPS 17 soundstage radar, live `32,768`-tap L/R FIR plot, machined rotary knobs, and 5 switchable color palettes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/akshaybapat6365/xps17-studio-audio/main/bootstrap.sh | bash

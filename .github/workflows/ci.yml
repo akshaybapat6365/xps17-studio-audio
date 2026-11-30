@@ -91,7 +91,7 @@ jobs:
           name: xps17-studio-dsp-linux-x86_64
           path: dsp-engine
 
-      - name: Verify exact LADSPA v1.1 descriptor, 14 ports & audio-thread execution
+      - name: Verify exact LADSPA v1.1 descriptor, 15 ports & audio-thread execution
         run: |
           python3 - <<'PY'
           import ctypes
@@ -177,6 +177,7 @@ jobs:
               ("Drive (dB)", LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL),
               ("Ceiling (dBFS)", LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL),
               ("Excursion Guard", LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL),
+              ("latency", LADSPA_PORT_OUTPUT | LADSPA_PORT_CONTROL),
           ]
           assert desc.PortCount == len(expected_ports), f"PortCount={desc.PortCount}, expected {len(expected_ports)}"
 
@@ -194,7 +195,8 @@ jobs:
           in_r = (ctypes.c_float * n)(*[0.25 * math.cos(2.0 * math.pi * 440.0 * i / 48000.0) for i in range(n)])
           out_l = (ctypes.c_float * n)()
           out_r = (ctypes.c_float * n)()
-          controls = [ctypes.c_float(v) for v in (0.0, -12.0, 1.0, 82.0, 1.0, 0.85, 0.0, 7.0, -1.0, 1.0)]
+          controls = [ctypes.c_float(v) for v in (0.0, -12.0, 1.0, 82.0, 1.0, 0.85, 0.28, 7.0, -0.8, 1.0)]
+          latency_out = ctypes.c_float(0.0)
 
           desc.connect_port(handle, 0, in_l)
           desc.connect_port(handle, 1, in_r)
@@ -202,11 +204,12 @@ jobs:
           desc.connect_port(handle, 3, out_r)
           for i, ctrl in enumerate(controls):
               desc.connect_port(handle, 4 + i, ctypes.byref(ctrl))
+          desc.connect_port(handle, 14, ctypes.byref(latency_out))
 
           if bool(desc.activate):
               desc.activate(handle)
-          # Advance past 8 ms lookahead limiter + 256-sample FIR block latency (643 samples)
-          for _ in range(4):
+          # Advance past 688-sample Studio Ultra latency (6 * 256 = 1536 samples)
+          for _ in range(6):
               desc.run(handle, n)
           if bool(desc.deactivate):
               desc.deactivate(handle)
@@ -216,7 +219,8 @@ jobs:
           assert all(math.isfinite(v) for v in out_l) and all(math.isfinite(v) for v in out_r), "Non-finite DSP output detected!"
           assert max_abs > 1e-5, f"Silent output detected (max_abs={max_abs})"
           assert max_abs <= 1.05, f"Unclamped peak exceeded ceiling safety bound (max_abs={max_abs})"
-          print(f"LADSPA ABI OK: UniqueID=597201 Label=xps17_studio_dsp Ports=14 max_abs={max_abs:.4f}")
+          assert latency_out.value >= 256.0, f"Expected non-zero latency port, got {latency_out.value}"
+          print(f"LADSPA ABI OK: UniqueID=597201 Label=xps17_studio_dsp Ports=15 latency={latency_out.value:.0f} max_abs={max_abs:.4f}")
           PY
 
   acoustics-and-controller-tests:
@@ -236,7 +240,7 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install numpy scipy pytest pyyaml
 
-      - name: Validate 4096-tap minimum-phase FIR kernels & dsp_params.json
+      - name: Validate 32,768-tap true-stereo mixed-phase FIR kernels & dsp_params.json
         run: |
           python3 - <<'PY'
           import json
@@ -249,18 +253,23 @@ jobs:
               "acoustics-research/kernels/xps17-studio-spatial.wav",
               "acoustics-research/kernels/xps17-studio-reference.wav",
               "acoustics-research/kernels/xps17-studio-voice.wav",
+              "acoustics-research/kernels/portable-studio-deep.wav",
+              "acoustics-research/kernels/portable-studio-spatial.wav",
+              "acoustics-research/kernels/portable-studio-reference.wav",
+              "acoustics-research/kernels/portable-studio-voice.wav",
           ]
           for kp in kernels:
               assert os.path.isfile(kp), f"Missing FIR kernel: {kp}"
               sr, data = wavfile.read(kp)
               assert sr == 48000, f"{kp}: sample rate {sr} != 48000"
               assert data.dtype == np.float32, f"{kp}: dtype {data.dtype} != float32"
-              assert data.ndim == 2 and data.shape == (4096, 2), f"{kp}: shape {data.shape} != (4096, 2)"
+              assert data.ndim == 2 and data.shape == (32768, 2), f"{kp}: shape {data.shape} != (32768, 2)"
               assert np.all(np.isfinite(data)), f"{kp}: contains NaN/Inf"
-              # Minimum-phase check: peak tap must occur early (first 128 samples = 2.67 ms)
-              peak_idx = int(np.argmax(np.abs(data[:, 0])))
-              assert peak_idx < 256, f"{kp}: peak_idx={peak_idx} too late for minimum-phase FIR"
-              print(f"FIR OK: {kp} sr={sr} shape={data.shape} peak_tap={peak_idx}")
+              # Mixed-phase pre-delay peak tap must land cleanly at or before sample 256 (5.33 ms)
+              peak_l = int(np.argmax(np.abs(data[:, 0])))
+              peak_r = int(np.argmax(np.abs(data[:, 1])))
+              assert peak_l <= 256 and peak_r <= 256, f"{kp}: peak=({peak_l},{peak_r}) exceeds 256-sample pre-delay"
+              print(f"FIR OK: {kp} sr={sr} shape={data.shape} peak_tap=({peak_l},{peak_r})")
 
           params_candidates = [
               "acoustics-research/dsp_params.json",
@@ -480,9 +489,9 @@ jobs:
               for fn in sorted(files):
                   if not fn.endswith((".c", ".h", ".patch", ".sh", ".conf")):
                       continue
-                  # Skip audit/test fixtures that intentionally list blocklisted register constants
+                  # Skip audit/test fixtures and kbuild-generated .mod.c files
                   rel = os.path.relpath(os.path.join(root, fn), kdir)
-                  if rel.startswith(("audit/", "verify/tests/", "verify/test_")):
+                  if rel.startswith(("audit/", "verify/tests/", "verify/test_")) or fn.endswith(".mod.c"):
                       continue
                   checked_files += 1
                   full = os.path.join(root, fn)
@@ -494,8 +503,20 @@ jobs:
                       if "GPL-2.0" not in head:
                           violations.append(f"{rel}: missing GPL-2.0 SPDX license header in top 10 lines")
 
+                  in_stock_reg_defaults = False
                   for lineno, line in enumerate(lines, 1):
                       stripped = line.strip()
+                      if fn == "rt1316-sdw.c":
+                          if stripped.startswith(("static const struct reg_default rt1316_reg", "static const struct reg_sequence rt1316_blind_write")):
+                              in_stock_reg_defaults = True
+                              continue
+                          if in_stock_reg_defaults:
+                              if stripped == "};":
+                                  in_stock_reg_defaults = False
+                              continue
+                          # Upstream kernel.org rt1316_io_init soft-reset (0xc000 <- 0x02)
+                          if stripped == "regmap_write(rt1316->regmap, 0xc000, 0x02);":
+                              continue
                       # Ignore pure comment lines and blocklist guard declarations
                       if stripped.startswith(("//", "*", "/*", "#")):
                           continue

@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly card='sofsoundwire'
+readonly pipewire_card='alsa_card.pci-0000_00_1f.3-platform-sof_sdw'
+readonly speaker_sink='alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Speaker__sink'
+readonly debounce_seconds="${OMARCHY_SPEAKER_DEBOUNCE_SECONDS:-0.5}"
+readonly cooldown_seconds="${OMARCHY_SPEAKER_COOLDOWN_SECONDS:-5}"
+readonly rt1316_broken_srcversion='6B1D5DCE07931F20A0763FD'
+readonly rt1316_srcversion_path="${OMARCHY_RT1316_SRCVERSION_PATH:-/sys/module/snd_soc_rt1316_sdw/srcversion}"
+readonly bq_target_profile='Precision 48kHz LR4'
+
+readonly -a control_names=(
+  'Speaker Switch'
+  'rt1316-1 RX Channel Select'
+  'rt1316-2 RX Channel Select'
+  'rt1316-1 DAC Switch'
+  'rt1316-2 DAC Switch'
+)
+readonly -a control_expected=('on' '1' '5' 'on,on' 'on,on')
+readonly -a control_setting=('on' 'L,L' 'R,R' '1,1' '1,1')
+readonly -a rt1316_amps=('rt1316-1' 'rt1316-2')
+
+log() {
+  printf 'omarchy-speaker-amp: %s\n' "$*" >&2
+}
+
+read_control() {
+  local output value
+
+  output="$(amixer -c "$card" cget name="$1" 2>/dev/null)" || return 1
+  value="$(awk -F= '/: values=/{print $2; exit}' <<<"$output")"
+  [[ -n "$value" ]] || return 1
+  printf '%s\n' "$value"
+}
+
+find_enum_item_index() {
+  local output idx
+
+  output="$(amixer -c "$card" cget name="$1" 2>/dev/null)" || return 1
+  idx="$(awk -v target="$2" '
+    /; Item #[0-9]+ / {
+      if (index($0, "\x27" target "\x27") > 0) {
+        sub(/^.*Item #/, "")
+        sub(/[^0-9].*$/, "")
+        print
+        exit
+      }
+    }
+  ' <<<"$output")"
+  [[ "$idx" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$idx"
+}
+
+rt1316_lr4_driver_loaded() {
+  local srcver
+
+  [[ -r "$rt1316_srcversion_path" ]] || return 1
+  IFS= read -r srcver <"$rt1316_srcversion_path" || return 1
+  srcver="${srcver//[[:space:]]/}"
+  [[ -n "$srcver" && "$srcver" != "$rt1316_broken_srcversion" ]]
+}
+
+pipewire_speaker_ready() {
+  pactl list short cards 2>/dev/null |
+    awk -v name="$pipewire_card" '$2 == name { found=1 } END { exit !found }' &&
+    pactl list short sinks 2>/dev/null |
+      awk -v name="$speaker_sink" '$2 == name { found=1 } END { exit !found }'
+}
+
+controls_ready() {
+  local name
+
+  for name in "${control_names[@]}"; do
+    read_control "$name" >/dev/null || return 1
+  done
+}
+
+wait_for_ready() {
+  local attempt
+
+  for ((attempt = 1; attempt <= 20; attempt++)); do
+    if pipewire_speaker_ready && controls_ready; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+audit_controls() {
+  local reason="$1" current after amp ctl target_idx
+  local index writes=0 failures=0
+
+  if ! wait_for_ready; then
+    log "audit reason=$reason result=unavailable writes=0"
+    return 1
+  fi
+
+  for index in "${!control_names[@]}"; do
+    current="$(read_control "${control_names[index]}")" || {
+      log "control=${control_names[index]} result=unavailable"
+      failures=$((failures + 1))
+      continue
+    }
+    [[ "$current" == "${control_expected[index]}" ]] && continue
+
+    writes=$((writes + 1))
+    if ! amixer -c "$card" cset name="${control_names[index]}" \
+      "${control_setting[index]}" >/dev/null; then
+      log "control=${control_names[index]} result=write-failed before=$current"
+      failures=$((failures + 1))
+    fi
+
+    after="$(read_control "${control_names[index]}")" || after='<unavailable>'
+    if [[ "$after" != "${control_expected[index]}" ]]; then
+      log "control=${control_names[index]} result=verify-failed before=$current after=$after expected=${control_expected[index]}"
+      failures=$((failures + 1))
+    fi
+  done
+
+  # Optional custom snd-soc-rt1316-sdw BQ crossover controls:
+  # - Always keep BQ Crossover Switch enabled when exposed.
+  # - Select "Precision 48kHz LR4" ONLY when 7.2.15.3+ is loaded (srcversion != broken 7.2.15.2)
+  #   AND the kcontrol enum explicitly advertises 'Precision 48kHz LR4'.
+  for amp in "${rt1316_amps[@]}"; do
+    ctl="${amp} BQ Crossover Switch"
+    if current="$(read_control "$ctl")"; then
+      if [[ "$current" != 'on' ]]; then
+        writes=$((writes + 1))
+        if ! amixer -c "$card" cset name="$ctl" on >/dev/null; then
+          log "control=$ctl result=write-failed before=$current"
+          failures=$((failures + 1))
+        fi
+        after="$(read_control "$ctl")" || after='<unavailable>'
+        if [[ "$after" != 'on' ]]; then
+          log "control=$ctl result=verify-failed before=$current after=$after expected=on"
+          failures=$((failures + 1))
+        fi
+      fi
+    fi
+
+    ctl="${amp} BQ Crossover Profile"
+    if current="$(read_control "$ctl")"; then
+      if rt1316_lr4_driver_loaded && target_idx="$(find_enum_item_index "$ctl" "$bq_target_profile")"; then
+        if [[ "$current" != "$target_idx" ]]; then
+          writes=$((writes + 1))
+          if ! amixer -c "$card" cset name="$ctl" "$target_idx" >/dev/null; then
+            log "control=$ctl result=write-failed before=$current"
+            failures=$((failures + 1))
+          fi
+          after="$(read_control "$ctl")" || after='<unavailable>'
+          if [[ "$after" != "$target_idx" ]]; then
+            log "control=$ctl result=verify-failed before=$current after=$after expected=$target_idx"
+            failures=$((failures + 1))
+          fi
+        fi
+      fi
+    fi
+  done
+
+  if ((failures > 0)); then
+    log "audit reason=$reason result=failed writes=$writes failures=$failures"
+    return 1
+  elif ((writes > 0)); then
+    log "audit reason=$reason result=repaired writes=$writes"
+  else
+    log "audit reason=$reason result=healthy writes=0"
+  fi
+  return 0
+}
+
+monotonic_seconds() {
+  local uptime ignored
+  read -r uptime ignored </proc/uptime
+  printf '%s\n' "${uptime%%.*}"
+}
+
+subscription_pid=''
+
+cleanup_subscription() {
+  if [[ "$subscription_pid" =~ ^[0-9]+$ ]]; then
+    kill -TERM "$subscription_pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "$subscription_pid" 2>/dev/null || break
+      sleep 0.02
+    done
+    kill -KILL "$subscription_pid" 2>/dev/null || true
+    wait "$subscription_pid" 2>/dev/null || true
+    subscription_pid=''
+  fi
+}
+
+stop_watcher() {
+  cleanup_subscription
+  exit 0
+}
+
+watch_controls() {
+  local event now read_status retry_pending=0 retry_at suppress_until subscription_fd
+
+  trap stop_watcher INT TERM
+  trap cleanup_subscription EXIT
+  now="$(monotonic_seconds)"
+  suppress_until=$((now + cooldown_seconds))
+  retry_at="$suppress_until"
+  if ! audit_controls startup; then
+    retry_pending=1
+  fi
+
+  while true; do
+    coproc PACTL_SUBSCRIPTION { exec pactl subscribe 2>/dev/null; }
+    subscription_pid="$PACTL_SUBSCRIPTION_PID"
+    subscription_fd="${PACTL_SUBSCRIPTION[0]}"
+
+    while true; do
+      now="$(monotonic_seconds)"
+      if ((retry_pending && now >= retry_at)); then
+        if audit_controls startup-retry; then
+          retry_pending=0
+        else
+          now="$(monotonic_seconds)"
+          retry_at=$((now + cooldown_seconds))
+        fi
+      fi
+
+      if IFS= read -r -t 1 -u "$subscription_fd" event 2>/dev/null; then
+        [[ "$event" =~ ^Event\ \'(new|change)\'\ on\ card\ \#[0-9]+$ ]] || continue
+        now="$(monotonic_seconds)"
+        ((now < suppress_until)) && continue
+
+        sleep "$debounce_seconds"
+        if audit_controls card-event; then
+          retry_pending=0
+        else
+          retry_pending=1
+        fi
+        now="$(monotonic_seconds)"
+        suppress_until=$((now + cooldown_seconds))
+        retry_at="$suppress_until"
+        continue
+      fi
+
+      read_status=$?
+      ((read_status > 128)) && continue
+      break
+    done
+
+    wait "$subscription_pid" 2>/dev/null || true
+    subscription_pid=''
+    log 'subscription ended; reconnecting'
+    sleep 1
+  done
+}
+
+[[ "$debounce_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]] || {
+  log "invalid debounce seconds: $debounce_seconds"
+  exit 2
+}
+[[ "$cooldown_seconds" =~ ^[0-9]+$ ]] || {
+  log "invalid cooldown seconds: $cooldown_seconds"
+  exit 2
+}
+
+case "${1:-}" in
+  --watch) watch_controls ;;
+  '') audit_controls manual ;;
+  *) log "usage: ${0##*/} [--watch]"; exit 2 ;;
+esac

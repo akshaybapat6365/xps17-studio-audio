@@ -150,6 +150,7 @@ assert depth == 0, f"Unclosed braces in ucm2-drc-fence.conf (depth={depth})"
 assert re.search(r'^\s*Define\.PostMixerSpeakerPlaybackDrcSwitch\s+"N/A"\s*$', fence, re.M), "Missing DRC switch fence"
 assert re.search(r'^\s*Define\.PostMixerSpeakerPlaybackDrcBlob\s+""\s*$', fence, re.M), "Missing DRC blob fence"
 assert "Type Path" in fence and "Mode read" in fence, "Optional EQIIR blob must be guarded by Path condition"
+assert "eqiir_subsonic_20hz_dc_fence.bin" in fence, "UCM2 fence must reference 20 Hz BW4 DC fence blob"
 
 target = f"/usr/share/alsa/ucm2/blobs/sof/user_configs/{vendor}/{product}.conf"
 print(f"    resolved UCM2 deploy target: {target}")
@@ -302,10 +303,11 @@ for fname, info in meta["blobs"].items():
     raw = (bdir / fname).read_bytes()
     assert len(raw) == info["total_size_bytes"], f"{fname} size mismatch"
     assert hashlib.sha256(raw).hexdigest() == info["sha256"], f"{fname} sha256 mismatch"
-assert len(meta["blobs"]) == 3
+assert "eqiir_subsonic_20hz_dc_fence.bin" in meta["blobs"]
+assert len(meta["blobs"]) == 4
 PY
 then
-  ok "Staged SOF IPC4 EQIIR blobs (3 files) verified against blobs_metadata.json SHA256s"
+  ok "Staged SOF IPC4 EQIIR blobs (4 files incl. 20 Hz DC fence) verified against blobs_metadata.json SHA256s"
 else
   fail "Staged EQIIR blob integrity check failed"
 fi

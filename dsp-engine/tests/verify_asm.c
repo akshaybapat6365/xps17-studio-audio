@@ -41,6 +41,21 @@ extern void xps17_avx2_svf_bank8_f32(
     const float *in8, float *lp8, float *bp8, float *hp8,
     const float *coeffs_a1_a2_a3_k, float *state_ic1_ic2, size_t frames);
 
+extern double xps17_avx2_fir_dot_f64(const double *a, const double *b, size_t n);
+
+extern void xps17_avx2_cmul_acc_f64(
+    double *acc_re, double *acc_im,
+    const double *x_re, const double *x_im,
+    const double *h_re, const double *h_im,
+    size_t n);
+
+extern void xps17_avx2_svf_bank4_f64(
+    const double *in4, double *lp4, double *bp4, double *hp4,
+    const double *coeffs_a1_a2_a3_k, double *state_ic1_ic2, size_t frames);
+
+extern void xps17_avx2_cvt_f32_to_f64(const float *src, double *dst, size_t n);
+extern void xps17_avx2_cvt_f64_to_f32(const double *src, float *dst, size_t n);
+
 /* ---- Strict Non-Vectorized C Scalar Reference Implementations ---- */
 __attribute__((noinline, optimize("no-tree-vectorize")))
 static float scalar_fir_dot_f32(const float *a, const float *b, size_t n) {
@@ -141,6 +156,62 @@ static void scalar_svf_bank8_f32(
         }
         state[0 * 8 + ch] = ic1;
         state[1 * 8 + ch] = ic2;
+    }
+}
+
+__attribute__((noinline, optimize("no-tree-vectorize")))
+static double scalar_fir_dot_f64(const double *a, const double *b, size_t n) {
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        acc += a[i] * b[i];
+    }
+    return acc;
+}
+
+__attribute__((noinline, optimize("no-tree-vectorize")))
+static void scalar_cmul_acc_f64(
+    double *acc_re, double *acc_im,
+    const double *x_re, const double *x_im,
+    const double *h_re, const double *h_im,
+    size_t n)
+{
+    for (size_t k = 0; k < n; ++k) {
+        double xr = x_re[k];
+        double xi = x_im[k];
+        double hr = h_re[k];
+        double hi = h_im[k];
+        acc_re[k] += xr * hr - xi * hi;
+        acc_im[k] += xr * hi + xi * hr;
+    }
+}
+
+__attribute__((noinline, optimize("no-tree-vectorize")))
+static void scalar_svf_bank4_f64(
+    const double *in4, double *lp4, double *bp4, double *hp4,
+    const double *coeffs, double *state, size_t frames)
+{
+    for (size_t ch = 0; ch < 4; ++ch) {
+        double a1 = coeffs[0 * 4 + ch];
+        double a2 = coeffs[1 * 4 + ch];
+        double a3 = coeffs[2 * 4 + ch];
+        double k  = coeffs[3 * 4 + ch];
+        double ic1 = state[0 * 4 + ch];
+        double ic2 = state[1 * 4 + ch];
+        for (size_t t = 0; t < frames; ++t) {
+            size_t idx = t * 4 + ch;
+            double v0 = in4[idx];
+            double v3 = v0 - ic2;
+            double v1 = a1 * ic1 + a2 * v3;
+            double v2 = ic2 + a2 * ic1 + a3 * v3;
+            ic1 = 2.0 * v1 - ic1;
+            ic2 = 2.0 * v2 - ic2;
+            double hp = v0 - k * v1 - v2;
+            lp4[idx] = v2;
+            bp4[idx] = v1;
+            hp4[idx] = hp;
+        }
+        state[0 * 4 + ch] = ic1;
+        state[1 * 4 + ch] = ic2;
     }
 }
 
@@ -538,7 +609,124 @@ int main(void) {
     }
 
     (void)sink;
+
+    /* ========================================================================
+     * 64-BIT DOUBLE-PRECISION (f64 / __m256d) KERNEL VERIFICATION
+     * ======================================================================== */
+    {
+        double a64[600], b64[600];
+        for (size_t i = 0; i < 600; ++i) {
+            a64[i] = (double)rng_f32();
+            b64[i] = (double)rng_f32();
+        }
+        double max_err_fir64 = 0.0;
+        for (size_t e = 0; e < num_edges; ++e) {
+            size_t n = edge_lens[e];
+            for (size_t off = 0; off < 4; ++off) {
+                double got = xps17_avx2_fir_dot_f64(a64 + off, b64 + off + 1, n);
+                double ref = scalar_fir_dot_f64(a64 + off, b64 + off + 1, n);
+                double err = fabs(got - ref);
+                if (err > max_err_fir64) max_err_fir64 = err;
+            }
+        }
+        if (!isfinite(max_err_fir64) || max_err_fir64 >= 1e-12) {
+            fprintf(stderr, "FAIL [fir_dot_f64]: max_abs_err = %.9e\n", max_err_fir64);
+            return 1;
+        }
+
+        double xr[600], xi[600], hr[600], hi[600], ar_avx[600], ai_avx[600], ar_ref[600], ai_ref[600];
+        for (size_t i = 0; i < 600; ++i) {
+            xr[i] = (double)rng_f32();
+            xi[i] = (double)rng_f32();
+            hr[i] = (double)rng_f32();
+            hi[i] = (double)rng_f32();
+        }
+        double max_err_cmul64 = 0.0;
+        for (size_t e = 0; e < num_edges; ++e) {
+            size_t n = edge_lens[e];
+            for (size_t off = 0; off < 4; ++off) {
+                memcpy(ar_avx, a64, sizeof(a64));
+                memcpy(ai_avx, b64, sizeof(b64));
+                memcpy(ar_ref, a64, sizeof(a64));
+                memcpy(ai_ref, b64, sizeof(b64));
+                xps17_avx2_cmul_acc_f64(ar_avx + off, ai_avx + off, xr + off, xi + off, hr + off, hi + off, n);
+                scalar_cmul_acc_f64(ar_ref + off, ai_ref + off, xr + off, xi + off, hr + off, hi + off, n);
+                for (size_t k = 0; k < n; ++k) {
+                    double er = fabs(ar_avx[off + k] - ar_ref[off + k]);
+                    double ei = fabs(ai_avx[off + k] - ai_ref[off + k]);
+                    if (er > max_err_cmul64) max_err_cmul64 = er;
+                    if (ei > max_err_cmul64) max_err_cmul64 = ei;
+                }
+            }
+        }
+        if (!isfinite(max_err_cmul64) || max_err_cmul64 >= 1e-12) {
+            fprintf(stderr, "FAIL [cmul_acc_f64]: max_abs_err = %.9e\n", max_err_cmul64);
+            return 1;
+        }
+
+        double coeffs64[16];
+        const double freqs4[4] = {82.0, 342.54, 1800.0, 5200.0};
+        const double qs4[4] = {0.541196100146197, 2.2, 0.7071067811865476, 1.3065629648763766};
+        for (int c = 0; c < 4; ++c) {
+            double g = tan(3.14159265358979323846 * freqs4[c] / 48000.0);
+            double k = 1.0 / qs4[c];
+            double a1 = 1.0 / (1.0 + g * (g + k));
+            coeffs64[0 * 4 + c] = a1;
+            coeffs64[1 * 4 + c] = g * a1;
+            coeffs64[2 * 4 + c] = g * g * a1;
+            coeffs64[3 * 4 + c] = k;
+        }
+        double *in4 = calloc(600 * 4, sizeof(double));
+        double *lp_a4 = calloc(600 * 4, sizeof(double));
+        double *bp_a4 = calloc(600 * 4, sizeof(double));
+        double *hp_a4 = calloc(600 * 4, sizeof(double));
+        double *lp_r4 = calloc(600 * 4, sizeof(double));
+        double *bp_r4 = calloc(600 * 4, sizeof(double));
+        double *hp_r4 = calloc(600 * 4, sizeof(double));
+        for (size_t i = 0; i < 600 * 4; ++i) in4[i] = (double)rng_f32();
+        double max_err_svf64 = 0.0;
+        for (size_t e = 0; e < num_edges; ++e) {
+            size_t frames = edge_lens[e];
+            double st_a[8] = {0.01, -0.02, 0.03, -0.01, 0.02, -0.03, 0.01, -0.02};
+            double st_r[8];
+            memcpy(st_r, st_a, sizeof(st_a));
+            xps17_avx2_svf_bank4_f64(in4, lp_a4, bp_a4, hp_a4, coeffs64, st_a, frames);
+            scalar_svf_bank4_f64(in4, lp_r4, bp_r4, hp_r4, coeffs64, st_r, frames);
+            for (size_t i = 0; i < frames * 4; ++i) {
+                double el = fabs(lp_a4[i] - lp_r4[i]);
+                double eb = fabs(bp_a4[i] - bp_r4[i]);
+                double eh = fabs(hp_a4[i] - hp_r4[i]);
+                if (el > max_err_svf64) max_err_svf64 = el;
+                if (eb > max_err_svf64) max_err_svf64 = eb;
+                if (eh > max_err_svf64) max_err_svf64 = eh;
+            }
+        }
+        free(in4); free(lp_a4); free(bp_a4); free(hp_a4);
+        free(lp_r4); free(bp_r4); free(hp_r4);
+        if (!isfinite(max_err_svf64) || max_err_svf64 >= 1e-12) {
+            fprintf(stderr, "FAIL [svf_bank4_f64]: max_abs_err = %.9e\n", max_err_svf64);
+            return 1;
+        }
+
+        float f32_in[520], f32_out[520];
+        double f64_mid[520];
+        fill_rand(f32_in, 520, 1.0f);
+        for (size_t e = 0; e < num_edges; ++e) {
+            size_t n = edge_lens[e];
+            xps17_avx2_cvt_f32_to_f64(f32_in + 1, f64_mid + 1, n);
+            xps17_avx2_cvt_f64_to_f32(f64_mid + 1, f32_out + 1, n);
+            for (size_t i = 0; i < n; ++i) {
+                if (f32_in[1 + i] != f32_out[1 + i]) {
+                    fprintf(stderr, "FAIL [cvt_f32_f64]: roundtrip mismatch at i=%zu\n", i);
+                    return 1;
+                }
+            }
+        }
+        printf("ALL 5 f64 (__m256d) KERNELS PASSED (fir_err=%.2e, cmul_err=%.2e, svf_err=%.2e, cvt_err=0).\n",
+               max_err_fir64, max_err_cmul64, max_err_svf64);
+    }
+
     _mm_setcsr(prev_mxcsr);
-    printf("ALL 5 AVX2/FMA KERNELS PASSED (< 1e-5 max abs error).\n");
+    printf("ALL 10 AVX2/FMA KERNELS (f32 + f64) PASSED.\n");
     return 0;
 }

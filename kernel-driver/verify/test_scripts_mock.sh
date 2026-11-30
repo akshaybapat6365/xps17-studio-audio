@@ -323,11 +323,11 @@ ALSA
         > "$XPS17_DRIVER_DIR/snd-soc-rt1316-sdw.ko"
     cat > "$XPS17_DRIVER_DIR/dkms.conf" <<EOF
 PACKAGE_NAME="snd-soc-rt1316-sdw-xps17"
-PACKAGE_VERSION="7.2.15.2"
+PACKAGE_VERSION="7.2.15.3"
 BUILT_MODULE_NAME[0]="snd-soc-rt1316-sdw"
 DEST_MODULE_LOCATION[0]="/updates/dkms"
 AUTOINSTALL="yes"
-BUILD_EXCLUSIVE_KERNEL="^7\.2\.15-1-omarchy$"
+BUILD_EXCLUSIVE_KERNEL="^7\.2\.15-[0-9]+-omarchy$"
 EOF
     echo "/* mock c */" > "$XPS17_DRIVER_DIR/rt1316-sdw.c"
     echo "/* mock h */" > "$XPS17_DRIVER_DIR/rt1316-sdw.h"
@@ -535,21 +535,21 @@ setup_case "dkms-install-dry-run"
 run_mock "$SCRIPTS_DIR/dkms-install.sh" --dry-run
 assert_eq "exit code 0" "$LAST_RC" "0"
 assert_grep "dry-run-ok" "OUTCOME=dry-run-ok" "$CASE_DIR/stdout"
-assert_grep "dkms.conf validated" "dkms.conf validated: snd-soc-rt1316-sdw-xps17/7.2.15.2" "$CASE_DIR/stdout"
+assert_grep "dkms.conf validated" "dkms.conf validated: snd-soc-rt1316-sdw-xps17/7.2.15.3" "$CASE_DIR/stdout"
 assert_zero_mutations
-assert_eq "usr/src not staged in dry-run" "$( [[ ! -e "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.2" ]] && echo yes || echo no )" "yes"
+assert_eq "usr/src not staged in dry-run" "$( [[ ! -e "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.3" ]] && echo yes || echo no )" "yes"
 finish_case
 
-# 15. dkms-install.sh --confirm-live -> stages exact /usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.2/ and invokes exact commands
+# 15. dkms-install.sh --confirm-live -> stages exact /usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.3/ and invokes exact commands
 setup_case "dkms-install-confirm-live"
 run_mock "$SCRIPTS_DIR/dkms-install.sh" --confirm-live
 assert_eq "exit code 0" "$LAST_RC" "0"
 assert_grep "dkms-installed" "OUTCOME=dkms-installed" "$CASE_DIR/stdout"
-assert_eq "staged dkms.conf exists" "$( [[ -f "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.2/dkms.conf" ]] && echo yes || echo no )" "yes"
-assert_eq "staged policy header exists" "$( [[ -f "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.2/rt1316-xps17-policy.h" ]] && echo yes || echo no )" "yes"
-assert_grep "dkms add invoked" "^dkms add -m snd-soc-rt1316-sdw-xps17 -v 7.2.15.2$" "$MOCK_STATE/mutations.log"
-assert_grep "dkms build invoked" "^dkms build -m snd-soc-rt1316-sdw-xps17 -v 7.2.15.2 -k 7.2.15-1-omarchy$" "$MOCK_STATE/mutations.log"
-assert_grep "dkms install invoked" "^dkms install -m snd-soc-rt1316-sdw-xps17 -v 7.2.15.2 -k 7.2.15-1-omarchy$" "$MOCK_STATE/mutations.log"
+assert_eq "staged dkms.conf exists" "$( [[ -f "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.3/dkms.conf" ]] && echo yes || echo no )" "yes"
+assert_eq "staged policy header exists" "$( [[ -f "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-xps17-7.2.15.3/rt1316-xps17-policy.h" ]] && echo yes || echo no )" "yes"
+assert_grep "dkms add invoked" "^dkms add -m snd-soc-rt1316-sdw-xps17 -v 7.2.15.3$" "$MOCK_STATE/mutations.log"
+assert_grep "dkms build invoked" "^dkms build -m snd-soc-rt1316-sdw-xps17 -v 7.2.15.3 -k 7.2.15-1-omarchy$" "$MOCK_STATE/mutations.log"
+assert_grep "dkms install invoked" "^dkms install -m snd-soc-rt1316-sdw-xps17 -v 7.2.15.3 -k 7.2.15-1-omarchy$" "$MOCK_STATE/mutations.log"
 assert_grep "depmod invoked" "^depmod -a 7.2.15-1-omarchy$" "$MOCK_STATE/mutations.log"
 finish_case
 
@@ -623,12 +623,12 @@ finish_case
 setup_case "dkms-install-real-pkg-and-preinstall"
 cat > "$XPS17_DRIVER_DIR/dkms.conf" <<EOF
 PACKAGE_NAME="snd-soc-rt1316-sdw"
-PACKAGE_VERSION="7.2.15.2"
+PACKAGE_VERSION="7.2.15.3"
 BUILT_MODULE_NAME[0]="snd-soc-rt1316-sdw"
 DEST_MODULE_LOCATION[0]="/updates/dkms"
 AUTOINSTALL="yes"
 PRE_INSTALL="dkms-pre-install.sh"
-BUILD_EXCLUSIVE_KERNEL="^7\.2\.15-1-omarchy$"
+BUILD_EXCLUSIVE_KERNEL="^7\.2\.15-[0-9]+-omarchy$"
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$XPS17_DRIVER_DIR/dkms-pre-install.sh"
 chmod +x "$XPS17_DRIVER_DIR/dkms-pre-install.sh"
@@ -636,20 +636,20 @@ rm -f "$XPS17_DRIVER_DIR/SHA256SUMS"
 run_mock "$SCRIPTS_DIR/dkms-install.sh" --confirm-live
 assert_eq "exit code 0" "$LAST_RC" "0"
 assert_grep "dkms-installed" "OUTCOME=dkms-installed" "$CASE_DIR/stdout"
-assert_eq "staged PRE_INSTALL executable" "$( [[ -x "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-7.2.15.2/dkms-pre-install.sh" ]] && echo yes || echo no )" "yes"
-assert_grep "dkms add snd-soc-rt1316-sdw" "^dkms add -m snd-soc-rt1316-sdw -v 7.2.15.2$" "$MOCK_STATE/mutations.log"
+assert_eq "staged PRE_INSTALL executable" "$( [[ -x "$XPS17_ROOT/usr/src/snd-soc-rt1316-sdw-7.2.15.3/dkms-pre-install.sh" ]] && echo yes || echo no )" "yes"
+assert_grep "dkms add snd-soc-rt1316-sdw" "^dkms add -m snd-soc-rt1316-sdw -v 7.2.15.3$" "$MOCK_STATE/mutations.log"
 finish_case
 
 # 23. dkms-install.sh refuses missing PRE_INSTALL script declared in dkms.conf
 setup_case "dkms-install-missing-preinstall"
 cat > "$XPS17_DRIVER_DIR/dkms.conf" <<EOF
 PACKAGE_NAME="snd-soc-rt1316-sdw"
-PACKAGE_VERSION="7.2.15.2"
+PACKAGE_VERSION="7.2.15.3"
 BUILT_MODULE_NAME[0]="snd-soc-rt1316-sdw"
 DEST_MODULE_LOCATION[0]="/updates/dkms"
 AUTOINSTALL="yes"
 PRE_INSTALL="dkms-pre-install.sh"
-BUILD_EXCLUSIVE_KERNEL="^7\.2\.15-1-omarchy$"
+BUILD_EXCLUSIVE_KERNEL="^7\.2\.15-[0-9]+-omarchy$"
 EOF
 rm -f "$XPS17_DRIVER_DIR/dkms-pre-install.sh" "$XPS17_DRIVER_DIR/SHA256SUMS"
 run_mock "$SCRIPTS_DIR/dkms-install.sh" --confirm-live

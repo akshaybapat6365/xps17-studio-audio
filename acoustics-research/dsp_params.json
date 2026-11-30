@@ -1,6 +1,6 @@
 {
-  "schema_version": "1.0.0",
-  "generated_by": "Lead 2 (Acoustic Physics, Psychoacoustics & Primary Research-Paper DSP Architect)",
+  "schema_version": "2.0.0",
+  "generated_by": "impl-yeti-fir (Studio Ultra v2.0 Acoustic Inversion, Dual-Channel 32768-Tap Mixed-Phase FIR & Physics Parameter Engineer)",
   "device": {
     "model": "Dell XPS 17 9720",
     "dmi_sku": "0AFF",
@@ -15,8 +15,15 @@
       "waves_xtc_reference_distance_D": 0.72,
       "head_radius_a": 0.0875
     },
-    "hardware_crossover_prerequisite": "ALC1316 reg 0xC202=0xC0 + 0xC200=0xC0 pulse MUST be active on both amplifiers (woofer ~6.16 kHz LPF + 20 Hz HPF; tweeter ~838 Hz HPF + 20 Hz HPF)",
-    "measured_calibration_source": "/home/akshaybapat/project/omarchy-audio-tune/baseline_curve.npy"
+    "hardware_crossover_prerequisite": "ALC1316 reg 0xC202=0xC0 + 0xC200=0xC0 pulse on both amplifiers running Profile 1 ('Precision 48kHz LR4' @ 2300 Hz, 0.000 deg phase error, +/-0.00001 dB coherent sum); smooth compatibility preserved under Profile 0 ('Stock Dell')",
+    "measured_calibration_source": "/home/akshaybapat/project/omarchy-audio-tune/baseline_curve.npy",
+    "measured_calibration_sources": [
+      "/home/akshaybapat/project/omarchy-audio-tune/captures/gate0_base0..4.wav",
+      "/home/akshaybapat/project/omarchy-audio-tune/baseline_curve.npy",
+      "/home/akshaybapat/project/omarchy-audio-tune/captures/v2_{balanced,warm,voice,flat}.wav",
+      "/home/akshaybapat/project/xps17-speaker-stack/measure/results/sides-20261119-{201637,205418,205630}.json",
+      "/home/akshaybapat/project/xps17-studio-audio/kernel-driver/audit/waves_stradale_summary.json"
+    ]
   },
   "ladspa_contract": {
     "library": "libxps17_studio_dsp.so",
@@ -106,6 +113,14 @@
         "min": 0.0,
         "max": 1.0,
         "default": 1.0
+      },
+      {
+        "index": 14,
+        "name": "latency",
+        "direction": "output",
+        "unit": "samples",
+        "default": 576.0,
+        "notes": "FIR 256 + 512-tap linear-phase 5-band DynEQ 256 + 8x ADAA2 limiter 64 = 576 samples (12.0 ms)"
       }
     ],
     "mode_presets": {
@@ -116,9 +131,9 @@
         "physical_bass_hz": 82.0,
         "warmth_body": 1.0,
         "stage_depth": 0.85,
-        "spatial_xtc": 0.0,
+        "spatial_xtc": 0.28,
         "drive_db": 7.0,
-        "ceiling_dbfs": -1.0,
+        "ceiling_dbfs": -0.8,
         "excursion_guard": 1.0
       },
       "spatial": {
@@ -128,9 +143,9 @@
         "physical_bass_hz": 85.0,
         "warmth_body": 0.9,
         "stage_depth": 1.15,
-        "spatial_xtc": 0.75,
+        "spatial_xtc": 0.78,
         "drive_db": 7.0,
-        "ceiling_dbfs": -1.0,
+        "ceiling_dbfs": -0.8,
         "excursion_guard": 1.0
       },
       "reference": {
@@ -142,7 +157,7 @@
         "stage_depth": 0.35,
         "spatial_xtc": 0.0,
         "drive_db": 5.5,
-        "ceiling_dbfs": -1.0,
+        "ceiling_dbfs": -0.8,
         "excursion_guard": 1.0
       },
       "voice": {
@@ -154,64 +169,161 @@
         "stage_depth": 0.15,
         "spatial_xtc": 0.0,
         "drive_db": 6.5,
-        "ceiling_dbfs": -1.0,
+        "ceiling_dbfs": -0.8,
         "excursion_guard": 1.0
       }
     }
   },
   "pipeline_stage_order": {
-    "pre_hpf_bass_tap_invariant": "BassEngine taps raw full-range 32-175 Hz mono input BEFORE (in parallel with) the Klippel dynamic sliding HPF!",
-    "post_dynamics_spatial_invariant": "Stage 6 (SpatialEngine: Stage Depth + Shuffler XTC) MUST execute strictly AFTER Stage 5 (MultibandDynamics) and BEFORE Stage 7 (TruePeakLimiter) to eliminate pre-limiter Side-boost vocal/bass ducking.",
+    "precision": "End-to-end IEEE f64 (__m256d AVX2) internal signal path; f32 LADSPA boundary with zero internal dither (PipeWire S24_32LE triangular-hf dither downstream)",
+    "pre_hpf_bass_tap_invariant": "BassEngine taps raw full-range 32-175 Hz mono input BEFORE (in parallel with) the Klippel BW4 sliding HPF!",
+    "post_dynamics_spatial_invariant": "Stage 6 (AP2-matched <160 Hz mono matrix + 512-tap 151.8 us BACCH/FDTR XTC + 8-tap Haas) executes strictly AFTER Stage 5 (Linear-Phase 5-Band DynEQ) and BEFORE Stage 7 (8x ADAA2 Limiter).",
     "stages": [
       {
         "stage": 1,
-        "name": "input_sanitize_and_klippel_sliding_hpf",
-        "notes": "65-180 Hz dynamic HPF (resting 82 Hz) driven by excursion observer + Volume (dB)"
+        "name": "closed_loop_bs1770_lufs_and_10band_iso226",
+        "notes": "Gated BS.1770-5 LUFS (-14 LUFS target, -58 LUFS silence freeze) + physical volume -> 72 phon ref 10-band ISO 226:2023 + bounded [-3, +8.5 dB] auto-drive"
       },
       {
         "stage": 2,
-        "name": "hybrid_3band_psychoacoustic_bass_and_iso226",
-        "notes": "Phase-clean missing-fundamental bass + Warmth Body + live Volume-linked ISO 226:2023 shelves"
+        "name": "dual_channel_32768_mixed_phase_fdw_fir",
+        "notes": "32,768-tap @ 48 kHz (1.465 Hz bin, 256-sample pre-delay) true-stereo (h_L != h_R) NUPOLS f64 convolver"
       },
       {
         "stage": 3,
-        "name": "bass_mono_anchor_lr4",
-        "notes": "Exact 3-biquad M/S LR4 24 dB/oct (<180 Hz; 150 Hz in Reference) for coherent +5.6..+5.9 dB acoustic woofer coupling"
+        "name": "native_48khz_hilbert_iq_harmonic_bass",
+        "notes": "48 kHz f64 BW8 analytic-signal (Hilbert I/Q) phase-locked harmonic synth (Band 3 = -1.0) + YIN chord-IMD gate"
       },
       {
         "stage": 4,
-        "name": "minphase_room_harman_fir_4096",
-        "notes": "4096-tap @ 48 kHz per-mode speaker correction before multiband dynamics"
+        "name": "linear_phase_5band_dyneq_and_klippel_rk4_thermal",
+        "notes": "512-tap f64 linear-phase 5-band DynEQ (140/380/1800/5200 Hz, 0.00 dB vocal pumping) + 192 kHz RK4 Klippel (f_tc=390 Hz, BW4 sliding HPF 82-158 Hz + 342.5 Hz notch) + 2-node thermal guard"
       },
       {
         "stage": 5,
-        "name": "multiband_4band_lr4_dynamics",
-        "notes": "Phase-aligned 4-band LR4 (160, 750, 3500 Hz) delivering primary loudness lift into -2.2 dBFS pre-spatial headroom bus"
+        "name": "ap2_matched_mono_anchor_and_bacch_xtc_haas",
+        "notes": "Exact LR4/AP2 <160 Hz coherent mono matrix (zero 415 Hz panning flip) + 512-tap 151.8 us head-shadowed BACCH/FDTR XTC + 8-tap prime lateral Haas"
       },
       {
         "stage": 6,
-        "name": "post_dynamics_spatial_depth_and_shuffler_xtc",
-        "notes": "6A: Colorless Schroeder AP + 4.4-13.7 ms comb-free ER; 6B: Optional 256-tap (0.917 ms) Cooper-Bauck M/S Shuffler XTC"
-      },
-      {
-        "stage": 7,
-        "name": "final_4x_true_peak_safety_limiter",
-        "notes": "+0.8 dB gentle trim into -1.0 dBTP ceiling (10 ms lookahead, 80 ms release) -> hardware ALC1316 2-way crossover"
+        "name": "oversampled_8x_384khz_adaa2_true_peak_limiter",
+        "notes": "8x (384 kHz) linear-phase polyphase ADAA2 soft-knee + partial-linked (65% >200 Hz) -0.8 dBTP true-peak limiter -> hardware ALC1316 LR4 @ 2300 Hz crossover"
       }
     ]
   },
+  "fir": {
+    "taps": 32768,
+    "sample_rate_hz": 48000,
+    "bin_spacing_hz": 1.464844,
+    "duration_ms": 682.667,
+    "pre_delay_samples": 256,
+    "pre_delay_ms": 5.3333,
+    "true_stereo": true,
+    "channels": 2,
+    "encoding": "IEEE_FLOAT_32",
+    "phase_topology": "mixed_phase_fdw15_lr4_2300hz_allpass_tof7",
+    "xover_deembed_lr4_hz": 2300.0,
+    "driver_tof_offset_samples": 7,
+    "driver_tof_offset_ms": 0.1458,
+    "fdw_cycles": 15.0,
+    "pre_ringing_0_192_max_db": -92.51,
+    "max_residual_acoustic_lr_err_db": 0.473
+  },
+  "spatial": {
+    "itd_us": 151.8,
+    "itd_seconds": 0.0001518,
+    "speaker_span_m": 0.34,
+    "listener_dist_m": 0.55,
+    "listening_dist_m": 0.55,
+    "head_radius_m": 0.0875,
+    "bass_mono_crossover_hz": 160.0,
+    "mid_allpass_match": true,
+    "xtc_taps": 512,
+    "xtc_active_band_hz": [
+      160.0,
+      6200.0
+    ],
+    "mode_xtc_defaults": {
+      "deep": 0.28,
+      "spatial": 0.78,
+      "reference": 0.0,
+      "voice": 0.0
+    }
+  },
+  "loudness": {
+    "standard": "ISO 226:2023 + ITU-R BS.1770-5 Closed-Loop SPL",
+    "ref_phon": 72.0,
+    "reference_phon": 72.0,
+    "target_lufs": -14.0,
+    "voice_target_lufs": -16.0,
+    "reference_volume_db": -12.0,
+    "spl_cal_0dbfs": 82.0,
+    "silence_gate_lufs": -58.0,
+    "auto_drive_bounds_db": [
+      -3.0,
+      8.5
+    ],
+    "bands_hz": [
+      31.5,
+      63.0,
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0,
+      12500.0
+    ]
+  },
+  "thermal_protection_model": {
+    "topology": "Dual-time-constant 2-node thermal network (voice coil + magnet/chassis)",
+    "r_dc_ohm": 5.8,
+    "alpha_cu": 0.00393,
+    "alpha_cu_per_k": 0.00393,
+    "tau_vc_s": 1.5,
+    "tau_mag_s": 40.0,
+    "t_soft_c": 82.0,
+    "t_hard_c": 98.0,
+    "t_knee_c": 82.0,
+    "t_limit_c": 98.0,
+    "t_ambient_c": 40.0,
+    "t_window_k": 16.0,
+    "r_th_vc_k_per_w": 13.5,
+    "r_th_mag_k_per_w": 16.5,
+    "r_th_total_k_per_w": 30.0,
+    "c_th_vc_j_per_k": 0.1111,
+    "c_th_mag_j_per_k": 2.4242,
+    "max_continuous_rms_power_w": 2.0,
+    "max_short_term_peak_power_w": 2.5,
+    "max_thermal_gain_reduction_db": -6.0
+  },
   "excursion": {
-    "f0_hz": 145.0,
-    "q_ts": 0.85,
-    "q_m": 0.85,
+    "f0_hz": 390.0,
+    "f_tc": 390.0,
+    "q_ts": 1.48,
+    "q_tc": 1.48,
+    "q_m": 1.48,
+    "q_obs": 1.55,
+    "x_max_mm": 0.4,
+    "x_safe_mm": 0.34,
+    "peak_hz": 342.54,
     "x_max_norm": 0.5,
     "f_min_hz": 82.0,
+    "f_rest": 82.0,
     "f_max_hz": 158.0,
-    "attack_ms": 2.0,
-    "release_ms": 110.0
+    "f_max": 158.0,
+    "q1": 0.5411961,
+    "q2": 1.306563,
+    "attack_ms": 1.5,
+    "release_ms": 110.0,
+    "lookahead_ms": 1.0
   },
   "bass": {
-    "mono_crossover_hz": 180.0,
+    "mono_crossover_hz": 160.0,
+    "hilbert_analytic": true,
+    "sample_rate_hz": 48000,
+    "crossover_slope": "BW8",
     "band_edges_hz": [
       32.0,
       68.0,
@@ -220,18 +332,18 @@
     ],
     "harmonic_weights": [
       [
-        0.55,
-        0.7,
+        0.68,
+        0.58,
         0.45
       ],
       [
-        0.8,
-        0.45,
-        0.15
+        0.88,
+        0.47,
+        0.0
       ],
       [
-        0.65,
-        0.2,
+        -1.0,
+        0.0,
         0.0
       ]
     ],
@@ -268,8 +380,13 @@
     "warmth_max_db": 4.0
   },
   "sliding_hpf": {
-    "topology": "4th-order Butterworth TPT-SVF (Zero-Delay Feedback, 2 cascaded 2nd-order SVF sections)",
+    "topology": "BW4",
+    "topology_description": "4th-order Butterworth TPT-SVF (Zero-Delay Feedback, 2 cascaded 2nd-order SVF sections)",
     "slope_db_per_oct": 24.0,
+    "f_rest": 82.0,
+    "f_min_hz": 82.0,
+    "q1": 0.5411961,
+    "q2": 1.306563,
     "stage_q": [
       0.541196100146197,
       1.3065629648763766
@@ -284,8 +401,10 @@
       "studio_reference": 80.0,
       "studio_voice": 105.0
     },
-    "f_max_default_hz": 155.0,
-    "f_max_hard_clamp_hz": 160.0,
+    "f_max": 158.0,
+    "f_max_hz": 158.0,
+    "f_max_default_hz": 158.0,
+    "f_max_hard_clamp_hz": 158.0,
     "x_knee_norm_safe": 0.62,
     "x_limit_norm_safe": 1.48,
     "x_knee_norm_xmax": 0.527,
@@ -295,10 +414,20 @@
     "envelope_release_slow_ms": 180.0,
     "envelope_slow_floor_weight": 0.82,
     "cutoff_slew_tau_ms": 0.5,
+    "lookahead_ms": 1.0,
     "stage_a_lookahead_ms": 1.0,
     "formula": "f_hp = f_min + ExcursionGuard * (f_max - f_min) * smoothstep((X_env - X_knee) / (X_limit - X_knee))"
   },
   "klippel_physics": {
+    "f_tc": 390.0,
+    "Q_tc": 1.48,
+    "q_tc": 1.48,
+    "q_obs": 1.55,
+    "x_max_mm": 0.4,
+    "x_safe_mm": 0.34,
+    "peak_hz": 342.54,
+    "r_dc_ohm": 5.8,
+    "alpha_cu": 0.00393,
     "calibration_provenance": {
       "acoustic_data": "/home/akshaybapat/project/omarchy-audio-tune/baseline_curve.npy",
       "hardware_spec_source": "/home/akshaybapat/project/xps17-speaker-stack/sense/protection-model/parameters.csv",
@@ -570,10 +699,15 @@
     },
     "thermal_protection_model": {
       "topology": "Dual-time-constant 2-node thermal network (voice coil + magnet/chassis)",
+      "r_dc_ohm": 5.8,
+      "alpha_cu": 0.00393,
+      "alpha_cu_per_k": 0.00393,
       "t_ambient_c": 40.0,
-      "t_knee_c": 80.0,
-      "t_limit_c": 100.0,
-      "t_window_k": 20.0,
+      "t_soft_c": 82.0,
+      "t_hard_c": 98.0,
+      "t_knee_c": 82.0,
+      "t_limit_c": 98.0,
+      "t_window_k": 16.0,
       "r_th_vc_k_per_w": 13.5,
       "r_th_mag_k_per_w": 16.5,
       "r_th_total_k_per_w": 30.0,
@@ -962,9 +1096,13 @@
     }
   },
   "iso226_2023_loudness": {
-    "standard": "ISO 226:2023 (3rd Edition, Normal equal-loudness-level contours, 29 1/3-octave bands)",
+    "standard": "ISO 226:2023 (3rd Edition, Normal equal-loudness-level contours, 29 1/3-octave bands) + BS.1770-5 Closed-Loop SPL",
     "reference_volume_db": -12.0,
-    "reference_phon": 70.0,
+    "ref_phon": 72.0,
+    "reference_phon": 72.0,
+    "target_lufs": -14.0,
+    "spl_cal_0dbfs": 82.0,
+    "silence_gate_lufs": -58.0,
     "volume_port_range_db": [
       -45.0,
       0.0
@@ -1004,19 +1142,25 @@
   "fir_kernels": {
     "design_methodology": {
       "sample_rate_hz": 48000,
-      "n_taps": 4096,
-      "design_nfft": 32768,
-      "tail_taper_samples": 256,
-      "raw_1khz_level_db": 68.592,
-      "robust_1khz_smooth_offset_db": 0.539,
+      "n_taps": 32768,
+      "bin_spacing_hz": 1.464844,
+      "duration_ms": 682.667,
+      "design_nfft": 131072,
+      "pre_delay_samples": 256,
+      "pre_delay_ms": 5.3333,
+      "true_stereo": true,
+      "tail_taper_samples": 1024,
+      "fdw_cycles": 15.0,
+      "xover_deembed_lr4_hz": 2300.0,
+      "driver_tof_offset_samples": 7.0,
       "valid_ess_band_hz": [
         100.0,
         14200.0
       ],
-      "smoothing_scheme": "ERB-aligned log-Gaussian variable-octave (1/5 oct <=1.2 kHz -> 1/3 oct @ 2.6 kHz -> 1/2 oct >=4.8 kHz)",
-      "regularization_scheme": "Kirkeby-Nelson (1998) frequency-dependent Tikhonov beta(f) + C^inf softplus gain envelope",
-      "phase_scheme": "Oppenheim-Schafer 32768-pt real-cepstrum Hilbert minimum-phase + 256-sample raised-cosine tail taper",
-      "normalization_scheme": "Pink-weighted broadband passband unity (200 Hz - 12 kHz mean = 0.000 dB)"
+      "smoothing_scheme": "15-cycle FDW + 2-session spatial fusion + ERB-aligned variable-octave (1/12 oct <=1 kHz -> 1/6 oct @ 2 kHz -> 1/3 oct @ 3.8 kHz -> 0.45 oct >=5.6 kHz)",
+      "regularization_scheme": "Kirkeby-Nelson (1998) spatial-variance Tikhonov beta(f) + Farina-safe sub-180 Hz C^inf softplus ceiling + differential L/R cavity calibration (EFX[0] + sides-20261119)",
+      "phase_scheme": "131,072-pt real-cepstrum Hilbert minimum-phase convolved with exact inverse LR4@2300Hz + 7-sample TOF excess-phase all-pass anchored at sample 256 + beta=8.5 Kaiser-Tukey pre-window (<-92 dB pre-ringing)",
+      "normalization_scheme": "Shared stereo pink-weighted passband unity (200 Hz - 12 kHz mean = 0.000 dB) preserving exact L/R acoustic parity"
     },
     "modes": {
       "deep": {
@@ -1024,104 +1168,62 @@
         "name": "Studio Deep",
         "filename": "xps17-studio-deep.wav",
         "path": "/home/akshaybapat/project/xps17-studio-audio/acoustics-research/kernels/xps17-studio-deep.wav",
-        "sha256": "1d19d9683c2f67430dd5b248da74c482d6eb89e54fc6a2fb89ebe3d14a467655",
+        "sha256": "a151c29ca251484bf7075c2287962e3809b814fcc6e506344fa25727dc945fe7",
         "sample_rate_hz": 48000,
         "channels": 2,
-        "taps": 4096,
+        "true_stereo": true,
+        "taps": 32768,
+        "pre_delay_samples": 256,
         "encoding": "IEEE_FLOAT_32",
         "headroom_and_gain": {
+          "rms_gain_l_db": 0.1865,
+          "rms_gain_r_db": -0.1865,
           "rms_gain_db": 0.0,
-          "power_rms_gain_db": 2.216,
-          "gain_1khz_db": -3.209,
-          "peak_mag_db": 6.06,
-          "peak_mag_hz": 206.5,
-          "min_mag_passband_db": -7.463,
-          "peak_boost_rel_1khz_db": 9.268,
-          "sub120_max_abs_db": 2.434,
-          "sub120_max_rel_1khz_db": 5.643,
-          "dc_gain_db": -14.242,
-          "nyquist_gain_db": -8.393,
+          "power_rms_gain_db": 1.477,
+          "gain_1khz_l_db": -0.604,
+          "gain_1khz_r_db": -1.792,
+          "peak_mag_db": 8.163,
+          "peak_mag_hz": 253.1,
+          "peak_boost_rel_1khz_db": 7.934,
+          "boost_150hz_rel_1khz_db": 3.216,
+          "boost_120hz_rel_1khz_db": 1.444,
+          "gain_2500hz_rel_1khz_db": -2.832,
+          "gain_5350hz_rel_1khz_db": 1.399,
+          "gain_6000hz_rel_1khz_db": 0.78,
+          "dc_gain_db": -12.683,
+          "nyquist_gain_db": -6.682,
           "recommended_pipewire_convolver_gain": 1.0,
-          "required_digital_headroom_db": 6.06
+          "required_digital_headroom_db": 8.16
         },
-        "time_domain_min_phase": {
-          "peak_sample_index": 0,
-          "peak_sample_abs": 0.971516,
-          "energy_within_1ms_pct": 98.956,
-          "energy_within_2ms_pct": 99.383,
-          "energy_within_5ms_pct": 99.984,
-          "tail_last256_rms_db": -100.17,
-          "truncation_max_err_50_18k_db": 0.107
+        "dual_channel_lr_calibration": {
+          "max_fir_l_minus_r_db": 3.328,
+          "max_time_tap_diff": 0.040985,
+          "residual_acoustic_lr_max_err_220_12k_db": 0.473,
+          "vocal_band_250_4k_lr_offset_db": 0.0164,
+          "sub140hz_lr_max_diff_db": 0.0001
         },
-        "group_delay_200_10k": {
-          "max_abs_ms": 1.8023,
-          "max_at_hz": 297.4,
-          "rms_ms": 0.2233,
-          "at_1khz_ms": 0.0559
+        "time_domain_mixed_phase": {
+          "peak_sample_index_l": 256,
+          "peak_sample_index_r": 256,
+          "pre_delay_ms": 5.3333,
+          "peak_sample_abs_l": 0.666069,
+          "peak_sample_abs_r": 0.707054,
+          "pre_ringing_0_192_max_l_db": -92.51,
+          "pre_ringing_0_192_max_r_db": -93.4,
+          "core_energy_2ms_pct": 98.898,
+          "core_energy_5ms_pct": 99.904,
+          "tail_last512_rms_db": -168.23,
+          "truncation_max_err_30_18k_db": 0.00209
+        },
+        "group_delay_250_12k": {
+          "fixed_latency_ms": 5.3333,
+          "net_post_lr4_rms_ms": 0.256,
+          "raw_at_1khz_ms": 5.3182
         },
         "acoustic_prediction_summary": {
-          "pink_rms_error_before_300_10k_db": 5.444,
-          "pink_rms_error_after_raw_300_10k_db": 1.717,
-          "pink_rms_error_after_smooth_300_10k_db": 0.204,
-          "peak_1500hz_raw_err_db": 0.716,
-          "peak_1500hz_smooth_err_db": 0.008,
+          "pink_rms_error_before_300_10k_db": 2.632,
+          "pink_rms_error_after_smooth_300_10k_db": 0.172,
           "reference_flatness": null
-        },
-        "critical_bands": {
-          "100-200": {
-            "stock_mean_db": -23.5,
-            "predicted_mean_db": -16.66,
-            "target_mean_db": 4.04,
-            "delta_over_stock_db": 6.84,
-            "raw_err_mean_db": -20.71,
-            "smooth_err_mean_db": -20.71,
-            "smooth_err_rms_db": 21.45
-          },
-          "200-350": {
-            "stock_mean_db": -10.57,
-            "predicted_mean_db": -1.89,
-            "target_mean_db": 2.62,
-            "delta_over_stock_db": 8.68,
-            "raw_err_mean_db": -4.5,
-            "smooth_err_mean_db": -4.58,
-            "smooth_err_rms_db": 5.96
-          },
-          "350-1000": {
-            "stock_mean_db": -0.65,
-            "predicted_mean_db": 0.9,
-            "target_mean_db": 0.88,
-            "delta_over_stock_db": 1.55,
-            "raw_err_mean_db": 0.01,
-            "smooth_err_mean_db": -0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "1000-2500": {
-            "stock_mean_db": 1.53,
-            "predicted_mean_db": -0.57,
-            "target_mean_db": -0.62,
-            "delta_over_stock_db": -2.1,
-            "raw_err_mean_db": 0.05,
-            "smooth_err_mean_db": 0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "2500-6000": {
-            "stock_mean_db": -5.4,
-            "predicted_mean_db": -2.38,
-            "target_mean_db": -1.75,
-            "delta_over_stock_db": 3.03,
-            "raw_err_mean_db": -0.63,
-            "smooth_err_mean_db": -0.16,
-            "smooth_err_rms_db": 0.3
-          },
-          "6000-12000": {
-            "stock_mean_db": -11.29,
-            "predicted_mean_db": -2.72,
-            "target_mean_db": -2.72,
-            "delta_over_stock_db": 8.57,
-            "raw_err_mean_db": -0.01,
-            "smooth_err_mean_db": -0.53,
-            "smooth_err_rms_db": 0.63
-          }
         }
       },
       "spatial": {
@@ -1129,104 +1231,62 @@
         "name": "Studio Spatial",
         "filename": "xps17-studio-spatial.wav",
         "path": "/home/akshaybapat/project/xps17-studio-audio/acoustics-research/kernels/xps17-studio-spatial.wav",
-        "sha256": "61e09be643cd0cb7b63b9f54eaa6d20efa84cda6405a7acd95a0ae9d2e58582f",
+        "sha256": "2404e5e35b4e47f697d6b9933f8b0b92e129c8f0ac6380cfa5e5318a9f5ea05f",
         "sample_rate_hz": 48000,
         "channels": 2,
-        "taps": 4096,
+        "true_stereo": true,
+        "taps": 32768,
+        "pre_delay_samples": 256,
         "encoding": "IEEE_FLOAT_32",
         "headroom_and_gain": {
-          "rms_gain_db": -0.0,
-          "power_rms_gain_db": 2.294,
-          "gain_1khz_db": -3.384,
-          "peak_mag_db": 5.885,
-          "peak_mag_hz": 206.5,
-          "min_mag_passband_db": -7.159,
-          "peak_boost_rel_1khz_db": 9.269,
-          "sub120_max_abs_db": 1.84,
-          "sub120_max_rel_1khz_db": 5.224,
-          "dc_gain_db": -14.394,
-          "nyquist_gain_db": -8.568,
+          "rms_gain_l_db": 0.1872,
+          "rms_gain_r_db": -0.1872,
+          "rms_gain_db": 0.0,
+          "power_rms_gain_db": 1.458,
+          "gain_1khz_l_db": -0.926,
+          "gain_1khz_r_db": -2.114,
+          "peak_mag_db": 7.818,
+          "peak_mag_hz": 253.1,
+          "peak_boost_rel_1khz_db": 7.934,
+          "boost_150hz_rel_1khz_db": 2.916,
+          "boost_120hz_rel_1khz_db": 1.144,
+          "gain_2500hz_rel_1khz_db": -2.418,
+          "gain_5350hz_rel_1khz_db": 2.414,
+          "gain_6000hz_rel_1khz_db": 1.897,
+          "dc_gain_db": -13.006,
+          "nyquist_gain_db": -7.005,
           "recommended_pipewire_convolver_gain": 1.0,
-          "required_digital_headroom_db": 5.89
+          "required_digital_headroom_db": 7.82
         },
-        "time_domain_min_phase": {
-          "peak_sample_index": 0,
-          "peak_sample_abs": 0.979479,
-          "energy_within_1ms_pct": 99.048,
-          "energy_within_2ms_pct": 99.432,
-          "energy_within_5ms_pct": 99.986,
-          "tail_last256_rms_db": -103.98,
-          "truncation_max_err_50_18k_db": 0.1297
+        "dual_channel_lr_calibration": {
+          "max_fir_l_minus_r_db": 3.398,
+          "max_time_tap_diff": 0.041455,
+          "residual_acoustic_lr_max_err_220_12k_db": 0.416,
+          "vocal_band_250_4k_lr_offset_db": 0.0142,
+          "sub140hz_lr_max_diff_db": 0.0001
         },
-        "group_delay_200_10k": {
-          "max_abs_ms": 1.9134,
-          "max_at_hz": 287.1,
-          "rms_ms": 0.2281,
-          "at_1khz_ms": 0.0563
+        "time_domain_mixed_phase": {
+          "peak_sample_index_l": 256,
+          "peak_sample_index_r": 256,
+          "pre_delay_ms": 5.3333,
+          "peak_sample_abs_l": 0.708897,
+          "peak_sample_abs_r": 0.750351,
+          "pre_ringing_0_192_max_l_db": -93.23,
+          "pre_ringing_0_192_max_r_db": -94.09,
+          "core_energy_2ms_pct": 99.082,
+          "core_energy_5ms_pct": 99.908,
+          "tail_last512_rms_db": -168.18,
+          "truncation_max_err_30_18k_db": 0.00125
+        },
+        "group_delay_250_12k": {
+          "fixed_latency_ms": 5.3333,
+          "net_post_lr4_rms_ms": 0.2586,
+          "raw_at_1khz_ms": 5.317
         },
         "acoustic_prediction_summary": {
-          "pink_rms_error_before_300_10k_db": 5.902,
-          "pink_rms_error_after_raw_300_10k_db": 1.837,
-          "pink_rms_error_after_smooth_300_10k_db": 0.554,
-          "peak_1500hz_raw_err_db": 0.716,
-          "peak_1500hz_smooth_err_db": 0.008,
+          "pink_rms_error_before_300_10k_db": 2.836,
+          "pink_rms_error_after_smooth_300_10k_db": 0.145,
           "reference_flatness": null
-        },
-        "critical_bands": {
-          "100-200": {
-            "stock_mean_db": -23.5,
-            "predicted_mean_db": -16.96,
-            "target_mean_db": 2.68,
-            "delta_over_stock_db": 6.54,
-            "raw_err_mean_db": -19.63,
-            "smooth_err_mean_db": -19.64,
-            "smooth_err_rms_db": 20.44
-          },
-          "200-350": {
-            "stock_mean_db": -10.57,
-            "predicted_mean_db": -2.12,
-            "target_mean_db": 1.68,
-            "delta_over_stock_db": 8.45,
-            "raw_err_mean_db": -3.8,
-            "smooth_err_mean_db": -3.87,
-            "smooth_err_rms_db": 5.18
-          },
-          "350-1000": {
-            "stock_mean_db": -0.65,
-            "predicted_mean_db": 0.56,
-            "target_mean_db": 0.55,
-            "delta_over_stock_db": 1.21,
-            "raw_err_mean_db": 0.01,
-            "smooth_err_mean_db": -0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "1000-2500": {
-            "stock_mean_db": 1.53,
-            "predicted_mean_db": -0.33,
-            "target_mean_db": -0.38,
-            "delta_over_stock_db": -1.86,
-            "raw_err_mean_db": 0.05,
-            "smooth_err_mean_db": 0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "2500-6000": {
-            "stock_mean_db": -5.4,
-            "predicted_mean_db": -1.72,
-            "target_mean_db": -0.89,
-            "delta_over_stock_db": 3.68,
-            "raw_err_mean_db": -0.84,
-            "smooth_err_mean_db": -0.37,
-            "smooth_err_rms_db": 0.72
-          },
-          "6000-12000": {
-            "stock_mean_db": -11.29,
-            "predicted_mean_db": -2.13,
-            "target_mean_db": -1.23,
-            "delta_over_stock_db": 9.16,
-            "raw_err_mean_db": -0.91,
-            "smooth_err_mean_db": -1.43,
-            "smooth_err_rms_db": 1.57
-          }
         }
       },
       "reference": {
@@ -1234,109 +1294,64 @@
         "name": "Studio Reference",
         "filename": "xps17-studio-reference.wav",
         "path": "/home/akshaybapat/project/xps17-studio-audio/acoustics-research/kernels/xps17-studio-reference.wav",
-        "sha256": "09827622d93c4d2be756121b31497c294669ed096360e0b448c216b05986080c",
+        "sha256": "48bb8a4deb94cb805b306fa91b45277aa156472450167561db08b168a9d82660",
         "sample_rate_hz": 48000,
         "channels": 2,
-        "taps": 4096,
+        "true_stereo": true,
+        "taps": 32768,
+        "pre_delay_samples": 256,
         "encoding": "IEEE_FLOAT_32",
         "headroom_and_gain": {
+          "rms_gain_l_db": 0.1881,
+          "rms_gain_r_db": -0.1881,
           "rms_gain_db": 0.0,
-          "power_rms_gain_db": 2.339,
-          "gain_1khz_db": -3.357,
-          "peak_mag_db": 6.042,
-          "peak_mag_hz": 208.0,
-          "min_mag_passband_db": -7.075,
-          "peak_boost_rel_1khz_db": 9.399,
-          "sub120_max_abs_db": 1.152,
-          "sub120_max_rel_1khz_db": 4.509,
-          "dc_gain_db": -14.346,
-          "nyquist_gain_db": -8.541,
+          "power_rms_gain_db": 1.477,
+          "gain_1khz_l_db": -0.838,
+          "gain_1khz_r_db": -2.026,
+          "peak_mag_db": 8.024,
+          "peak_mag_hz": 253.1,
+          "peak_boost_rel_1khz_db": 8.084,
+          "boost_150hz_rel_1khz_db": 2.516,
+          "boost_120hz_rel_1khz_db": 0.842,
+          "gain_2500hz_rel_1khz_db": -2.355,
+          "gain_5350hz_rel_1khz_db": 2.216,
+          "gain_6000hz_rel_1khz_db": 1.647,
+          "dc_gain_db": -12.917,
+          "nyquist_gain_db": -6.916,
           "recommended_pipewire_convolver_gain": 1.0,
-          "required_digital_headroom_db": 6.04
+          "required_digital_headroom_db": 8.02
         },
-        "time_domain_min_phase": {
-          "peak_sample_index": 0,
-          "peak_sample_abs": 0.987079,
-          "energy_within_1ms_pct": 99.063,
-          "energy_within_2ms_pct": 99.434,
-          "energy_within_5ms_pct": 99.988,
-          "tail_last256_rms_db": -101.79,
-          "truncation_max_err_50_18k_db": 0.1808
+        "dual_channel_lr_calibration": {
+          "max_fir_l_minus_r_db": 3.507,
+          "max_time_tap_diff": 0.041445,
+          "residual_acoustic_lr_max_err_220_12k_db": 0.352,
+          "vocal_band_250_4k_lr_offset_db": 0.0117,
+          "sub140hz_lr_max_diff_db": 0.0001
         },
-        "group_delay_200_10k": {
-          "max_abs_ms": 2.1838,
-          "max_at_hz": 282.7,
-          "rms_ms": 0.234,
-          "at_1khz_ms": 0.0593
+        "time_domain_mixed_phase": {
+          "peak_sample_index_l": 256,
+          "peak_sample_index_r": 256,
+          "pre_delay_ms": 5.3333,
+          "peak_sample_abs_l": 0.708539,
+          "peak_sample_abs_r": 0.749984,
+          "pre_ringing_0_192_max_l_db": -93.23,
+          "pre_ringing_0_192_max_r_db": -94.09,
+          "core_energy_2ms_pct": 98.973,
+          "core_energy_5ms_pct": 99.88,
+          "tail_last512_rms_db": -168.6,
+          "truncation_max_err_30_18k_db": 0.00124
+        },
+        "group_delay_250_12k": {
+          "fixed_latency_ms": 5.3333,
+          "net_post_lr4_rms_ms": 0.2604,
+          "raw_at_1khz_ms": 5.3201
         },
         "acoustic_prediction_summary": {
-          "pink_rms_error_before_300_10k_db": 5.744,
-          "pink_rms_error_after_raw_300_10k_db": 1.778,
-          "pink_rms_error_after_smooth_300_10k_db": 0.386,
-          "peak_1500hz_raw_err_db": 0.716,
-          "peak_1500hz_smooth_err_db": 0.008,
+          "pink_rms_error_before_300_10k_db": 2.728,
+          "pink_rms_error_after_smooth_300_10k_db": 0.136,
           "reference_flatness": {
-            "250_10000_hz_pink_rms_db": 0.655,
-            "250_10000_hz_min_err_db": -4.72,
-            "250_10000_hz_max_err_db": 0.01,
-            "280_10000_hz_pink_rms_db": 0.385,
-            "280_10000_hz_max_abs_err_db": 1.36
-          }
-        },
-        "critical_bands": {
-          "100-200": {
-            "stock_mean_db": -23.5,
-            "predicted_mean_db": -17.37,
-            "target_mean_db": 1.65,
-            "delta_over_stock_db": 6.12,
-            "raw_err_mean_db": -19.02,
-            "smooth_err_mean_db": -19.03,
-            "smooth_err_rms_db": 19.92
-          },
-          "200-350": {
-            "stock_mean_db": -10.57,
-            "predicted_mean_db": -2.19,
-            "target_mean_db": 1.06,
-            "delta_over_stock_db": 8.38,
-            "raw_err_mean_db": -3.25,
-            "smooth_err_mean_db": -3.32,
-            "smooth_err_rms_db": 4.55
-          },
-          "350-1000": {
-            "stock_mean_db": -0.65,
-            "predicted_mean_db": 0.41,
-            "target_mean_db": 0.4,
-            "delta_over_stock_db": 1.06,
-            "raw_err_mean_db": 0.01,
-            "smooth_err_mean_db": -0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "1000-2500": {
-            "stock_mean_db": 1.53,
-            "predicted_mean_db": -0.29,
-            "target_mean_db": -0.33,
-            "delta_over_stock_db": -1.81,
-            "raw_err_mean_db": 0.05,
-            "smooth_err_mean_db": 0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "2500-6000": {
-            "stock_mean_db": -5.4,
-            "predicted_mean_db": -1.72,
-            "target_mean_db": -0.98,
-            "delta_over_stock_db": 3.68,
-            "raw_err_mean_db": -0.74,
-            "smooth_err_mean_db": -0.28,
-            "smooth_err_rms_db": 0.54
-          },
-          "6000-12000": {
-            "stock_mean_db": -11.29,
-            "predicted_mean_db": -2.06,
-            "target_mean_db": -1.55,
-            "delta_over_stock_db": 9.23,
-            "raw_err_mean_db": -0.52,
-            "smooth_err_mean_db": -1.04,
-            "smooth_err_rms_db": 1.23
+            "280_12000_hz_pink_rms_db": 0.177,
+            "280_12000_hz_max_abs_err_db": 1.326
           }
         }
       },
@@ -1345,165 +1360,169 @@
         "name": "Studio Voice",
         "filename": "xps17-studio-voice.wav",
         "path": "/home/akshaybapat/project/xps17-studio-audio/acoustics-research/kernels/xps17-studio-voice.wav",
-        "sha256": "d9bcf22f7afff51bd2943dec0ce5ecabc9534c2c846f84f2bdc7053935b82e22",
+        "sha256": "320b3b0707cf9a47aeaf22da281c81c87a02a60f03fdeb5fb96c330c383b810f",
         "sample_rate_hz": 48000,
         "channels": 2,
-        "taps": 4096,
+        "true_stereo": true,
+        "taps": 32768,
+        "pre_delay_samples": 256,
         "encoding": "IEEE_FLOAT_32",
         "headroom_and_gain": {
+          "rms_gain_l_db": 0.1873,
+          "rms_gain_r_db": -0.1873,
           "rms_gain_db": 0.0,
-          "power_rms_gain_db": 1.599,
-          "gain_1khz_db": -3.045,
-          "peak_mag_db": 4.773,
-          "peak_mag_hz": 208.0,
-          "min_mag_passband_db": -8.673,
-          "peak_boost_rel_1khz_db": 7.818,
-          "sub120_max_abs_db": -3.55,
-          "sub120_max_rel_1khz_db": -0.505,
-          "dc_gain_db": -16.991,
-          "nyquist_gain_db": -12.029,
+          "power_rms_gain_db": 1.182,
+          "gain_1khz_l_db": -0.562,
+          "gain_1khz_r_db": -1.75,
+          "peak_mag_db": 6.98,
+          "peak_mag_hz": 253.1,
+          "peak_boost_rel_1khz_db": 6.734,
+          "boost_150hz_rel_1khz_db": -0.484,
+          "boost_120hz_rel_1khz_db": -2.75,
+          "gain_2500hz_rel_1khz_db": -0.515,
+          "gain_5350hz_rel_1khz_db": 1.107,
+          "gain_6000hz_rel_1khz_db": -0.425,
+          "dc_gain_db": -16.142,
+          "nyquist_gain_db": -10.14,
           "recommended_pipewire_convolver_gain": 1.0,
-          "required_digital_headroom_db": 4.77
+          "required_digital_headroom_db": 6.98
         },
-        "time_domain_min_phase": {
-          "peak_sample_index": 0,
-          "peak_sample_abs": 0.844109,
-          "energy_within_1ms_pct": 99.087,
-          "energy_within_2ms_pct": 99.511,
-          "energy_within_5ms_pct": 99.985,
-          "tail_last256_rms_db": -102.97,
-          "truncation_max_err_50_18k_db": 0.1686
+        "dual_channel_lr_calibration": {
+          "max_fir_l_minus_r_db": 3.403,
+          "max_time_tap_diff": 0.040234,
+          "residual_acoustic_lr_max_err_220_12k_db": 0.41,
+          "vocal_band_250_4k_lr_offset_db": 0.0141,
+          "sub140hz_lr_max_diff_db": 0.0001
         },
-        "group_delay_200_10k": {
-          "max_abs_ms": 2.3903,
-          "max_at_hz": 200.7,
-          "rms_ms": 0.2416,
-          "at_1khz_ms": 0.0745
+        "time_domain_mixed_phase": {
+          "peak_sample_index_l": 256,
+          "peak_sample_index_r": 256,
+          "pre_delay_ms": 5.3333,
+          "peak_sample_abs_l": 0.67781,
+          "peak_sample_abs_r": 0.718044,
+          "pre_ringing_0_192_max_l_db": -93.02,
+          "pre_ringing_0_192_max_r_db": -93.89,
+          "core_energy_2ms_pct": 98.909,
+          "core_energy_5ms_pct": 99.861,
+          "tail_last512_rms_db": -168.95,
+          "truncation_max_err_30_18k_db": 0.00162
+        },
+        "group_delay_250_12k": {
+          "fixed_latency_ms": 5.3333,
+          "net_post_lr4_rms_ms": 0.2646,
+          "raw_at_1khz_ms": 5.3326
         },
         "acoustic_prediction_summary": {
-          "pink_rms_error_before_300_10k_db": 5.237,
-          "pink_rms_error_after_raw_300_10k_db": 1.944,
-          "pink_rms_error_after_smooth_300_10k_db": 0.559,
-          "peak_1500hz_raw_err_db": 0.716,
-          "peak_1500hz_smooth_err_db": 0.008,
+          "pink_rms_error_before_300_10k_db": 2.7,
+          "pink_rms_error_after_smooth_300_10k_db": 0.145,
           "reference_flatness": null
-        },
-        "critical_bands": {
-          "100-200": {
-            "stock_mean_db": -23.5,
-            "predicted_mean_db": -21.3,
-            "target_mean_db": -2.19,
-            "delta_over_stock_db": 2.2,
-            "raw_err_mean_db": -19.11,
-            "smooth_err_mean_db": -19.11,
-            "smooth_err_rms_db": 19.95
-          },
-          "200-350": {
-            "stock_mean_db": -10.57,
-            "predicted_mean_db": -3.51,
-            "target_mean_db": 0.15,
-            "delta_over_stock_db": 7.06,
-            "raw_err_mean_db": -3.66,
-            "smooth_err_mean_db": -3.74,
-            "smooth_err_rms_db": 4.94
-          },
-          "350-1000": {
-            "stock_mean_db": -0.65,
-            "predicted_mean_db": -0.25,
-            "target_mean_db": -0.27,
-            "delta_over_stock_db": 0.4,
-            "raw_err_mean_db": 0.01,
-            "smooth_err_mean_db": -0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "1000-2500": {
-            "stock_mean_db": 1.53,
-            "predicted_mean_db": 0.35,
-            "target_mean_db": 0.3,
-            "delta_over_stock_db": -1.18,
-            "raw_err_mean_db": 0.05,
-            "smooth_err_mean_db": 0.0,
-            "smooth_err_rms_db": 0.01
-          },
-          "2500-6000": {
-            "stock_mean_db": -5.4,
-            "predicted_mean_db": -0.75,
-            "target_mean_db": 0.29,
-            "delta_over_stock_db": 4.65,
-            "raw_err_mean_db": -1.04,
-            "smooth_err_mean_db": -0.58,
-            "smooth_err_rms_db": 0.99
-          },
-          "6000-12000": {
-            "stock_mean_db": -11.29,
-            "predicted_mean_db": -3.91,
-            "target_mean_db": -3.32,
-            "delta_over_stock_db": 7.38,
-            "raw_err_mean_db": -0.59,
-            "smooth_err_mean_db": -1.11,
-            "smooth_err_rms_db": 1.48
-          }
         }
+      }
+    },
+    "portable_modes": {
+      "deep": {
+        "filename": "portable-studio-deep.wav",
+        "sha256": "828ba84b3115b8dfaa993d1ecec26a9d4e6dfacb9e58e5c669d2e45a175a6579",
+        "taps": 32768,
+        "pre_delay_samples": 256,
+        "peak_sample_abs": 0.779309
+      },
+      "spatial": {
+        "filename": "portable-studio-spatial.wav",
+        "sha256": "326411ff0a72fcb474b54cfd8e503a11bba61e6eb5a5ede8dc5408b0bf774d9f",
+        "taps": 32768,
+        "pre_delay_samples": 256,
+        "peak_sample_abs": 0.822268
+      },
+      "reference": {
+        "filename": "portable-studio-reference.wav",
+        "sha256": "b47e31b50711ffbc6b350362cdcd48c5299185ff1b47870bd7bfce47d4f7196b",
+        "taps": 32768,
+        "pre_delay_samples": 256,
+        "peak_sample_abs": 0.831461
+      },
+      "voice": {
+        "filename": "portable-studio-voice.wav",
+        "sha256": "12000c77d128487270c3a4bfe48f0c852bd2f806a4ffaead0d4e4cac7d8b996b",
+        "taps": 32768,
+        "pre_delay_samples": 256,
+        "peak_sample_abs": 0.852316
       }
     }
   },
   "multiband_dynamics": {
-    "crossover_type": "Phase-aligned 4-band LR4 tree (24 dB/oct, exact AP unity sum)",
+    "crossover_type": "512-tap f64 linear-phase 5-band FIR crossover (256-sample exact group delay, 0.00 deg dispersion, 0.00 dB vocal pumping)",
     "split_frequencies_hz": [
-      160.0,
-      750.0,
-      3500.0
+      140.0,
+      380.0,
+      1800.0,
+      5200.0
     ],
     "bands": [
       {
         "index": 0,
         "range_hz": [
           0.0,
-          160.0
+          140.0
         ],
         "name": "sub_bass",
         "threshold_dbfs": -13.0,
         "ratio": 2.8,
         "knee_db": 4.0,
-        "attack_ms": 18.0,
-        "release_ms": 120.0,
+        "attack_ms": 14.0,
+        "release_ms": 110.0,
         "makeup_db": 1.5,
         "band_ceiling_dbfs": -5.0
       },
       {
         "index": 1,
         "range_hz": [
-          160.0,
-          750.0
+          140.0,
+          380.0
         ],
-        "name": "warmth_vocal_body",
+        "name": "woofer_body_resonance_guard",
         "threshold_dbfs": -12.0,
-        "ratio": 2.5,
+        "ratio": 2.6,
         "knee_db": 4.0,
-        "attack_ms": 15.0,
-        "release_ms": 100.0,
-        "makeup_db": 1.5,
+        "attack_ms": 12.0,
+        "release_ms": 95.0,
+        "makeup_db": 1.4,
         "band_ceiling_dbfs": -4.6
       },
       {
         "index": 2,
         "range_hz": [
-          750.0,
-          3500.0
+          380.0,
+          1800.0
         ],
-        "name": "presence_stereo_inst",
+        "name": "vocal_midrange",
         "threshold_dbfs": -12.5,
-        "ratio": 3.0,
+        "ratio": 2.4,
         "knee_db": 4.0,
-        "attack_ms": 10.0,
-        "release_ms": 75.0,
+        "attack_ms": 12.0,
+        "release_ms": 80.0,
         "makeup_db": 1.2,
-        "band_ceiling_dbfs": -5.2
+        "band_ceiling_dbfs": -5.0
       },
       {
         "index": 3,
         "range_hz": [
-          3500.0,
+          1800.0,
+          5200.0
+        ],
+        "name": "presence_glare_tamer",
+        "threshold_dbfs": -12.5,
+        "ratio": 3.0,
+        "knee_db": 4.0,
+        "attack_ms": 9.0,
+        "release_ms": 70.0,
+        "makeup_db": 1.0,
+        "band_ceiling_dbfs": -5.2
+      },
+      {
+        "index": 4,
+        "range_hz": [
+          5200.0,
           24000.0
         ],
         "name": "air_treble",
@@ -1513,18 +1532,20 @@
         "attack_ms": 8.0,
         "release_ms": 60.0,
         "makeup_db": 1.0,
-        "band_ceiling_dbfs": -6.8
+        "band_ceiling_dbfs": -6.5
       }
     ],
-    "pre_spatial_headroom_bus_dbfs": -2.2,
+    "pre_spatial_headroom_bus_dbfs": -2.0,
     "final_true_peak_limiter": {
-      "oversampling": "4x_Catmull_Rom_or_polyphase_FIR",
-      "post_spatial_trim_db": 0.8,
-      "default_ceiling_dbfs": -1.0,
-      "lookahead_ms": 10.0,
-      "attack_ms": 2.5,
-      "release_ms": 80.0,
-      "stereo_link_pct": 100.0
+      "oversampling": "8x_384kHz_Kaiser_polyphase_FIR_ADAA2",
+      "post_spatial_trim_db": 0.6,
+      "default_ceiling_dbfs": -0.8,
+      "lookahead_ms": 1.3333,
+      "attack_ms": 1.0,
+      "release_fast_ms": 8.0,
+      "release_slow_ms": 95.0,
+      "stereo_link_below_200hz_pct": 100.0,
+      "stereo_link_above_200hz_pct": 65.0
     }
   },
   "spatial_depth_and_xtc": {
@@ -2281,8 +2302,9 @@
     }
   },
   "true_peak_limiter": {
-    "oversampling_factor": 4,
-    "interpolator": "4-point Catmull-Rom cubic / polyphase AVX2",
+    "oversampling_factor": 8,
+    "oversampled_rate_hz": 384000,
+    "interpolator": "256-tap Kaiser polyphase linear-phase FIR + ADAA2 soft-knee",
     "drive_db_range": [
       0.0,
       12.0
@@ -2292,10 +2314,13 @@
       -9.0,
       -0.3
     ],
-    "ceiling_dbfs_default": -1.0,
-    "lookahead_ms": 10.0,
-    "attack_ms": 2.5,
+    "ceiling_dbfs_default": -0.8,
+    "lookahead_ms": 1.3333,
+    "attack_ms": 1.0,
+    "release_fast_ms": 8.0,
+    "release_slow_ms": 95.0,
     "release_ms": 80.0,
-    "stereo_link_pct": 100.0
+    "stereo_link_below_200hz_pct": 100.0,
+    "stereo_link_above_200hz_pct": 65.0
   }
 }

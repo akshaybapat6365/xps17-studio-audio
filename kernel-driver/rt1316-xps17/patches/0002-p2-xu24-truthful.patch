@@ -1,0 +1,19 @@
+Subject: [PATCH 2/4] ASoC: rt1316-sdw: fix XU24 bypass register default to match hardware init
+
+XU24 bypass (0x41001208) is write-only in regmap, and rt1316_blind_write[]
+programs 0x00 (active, not bypassed) on every initialization. Change its
+reg_default from 0x01 to 0x00 so regcache_sync() and the "XU24 Bypass Switch"
+control truthfully match hardware after every re-initialization.
+
+---
+--- a/rt1316-sdw.c
++++ b/rt1316-sdw.c
+@@ -61,7 +61,7 @@
+ 	{ 0xd103, 0x00 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_FU21, RT1316_SDCA_CTL_FU_MUTE, CH_L), 0x01 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_FU21, RT1316_SDCA_CTL_FU_MUTE, CH_R), 0x01 },
+-	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_XU24, RT1316_SDCA_CTL_BYPASS, 0), 0x01 },
++	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_XU24, RT1316_SDCA_CTL_BYPASS, 0), 0x00 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE23, RT1316_SDCA_CTL_REQ_POWER_STATE, 0), 0x03 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE22, RT1316_SDCA_CTL_REQ_POWER_STATE, 0), 0x03 },
+ 	{ SDW_SDCA_CTL(FUNC_NUM_SMART_AMP, RT1316_SDCA_ENT_PDE24, RT1316_SDCA_CTL_REQ_POWER_STATE, 0), 0x03 },

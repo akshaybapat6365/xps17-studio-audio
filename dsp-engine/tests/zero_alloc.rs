@@ -241,8 +241,9 @@ fn zero_alloc_ladspa_run_out_of_place_and_aliased() {
         let mut stage: f32 = 0.85;
         let mut xtc: f32 = 0.75;
         let mut drive: f32 = 7.0;
-        let mut ceiling: f32 = -1.0;
+        let mut ceiling: f32 = -0.8;
         let mut excursion: f32 = 1.0;
+        let mut latency_out: f32 = -1.0;
 
         let connect = d.connect_port.unwrap();
         connect(inst, 0, in_l.as_mut_ptr());
@@ -260,8 +261,13 @@ fn zero_alloc_ladspa_run_out_of_place_and_aliased() {
         connect(inst, 11, &mut drive);
         connect(inst, 12, &mut ceiling);
         connect(inst, 13, &mut excursion);
+        connect(inst, 14, &mut latency_out);
 
         (d.activate.unwrap())(inst);
+        assert!(
+            latency_out >= 384.0 && latency_out <= 4096.0,
+            "LADSPA port 14 'latency' must publish exact sample delay after activate(), got {latency_out}"
+        );
         let run = d.run.unwrap();
 
         let mut non_finite = 0usize;

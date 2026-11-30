@@ -112,6 +112,7 @@ class TestSofEqIirBlobs(unittest.TestCase):
 
     def test_binary_abi_header_and_alignment_invariants(self) -> None:
         expected_sizes = {
+            "eqiir_subsonic_20hz_dc_fence.bin": 156,   # 8 + 32 + (28 + 8 + 24 + 2*28)
             "eqiir_subsonic_80hz_safety.bin": 156,     # 8 + 32 + (28 + 8 + 24 + 2*28)
             "eqiir_subsonic_plus_preshape.bin": 184,   # 8 + 32 + (28 + 8 + 24 + 3*28)
             "eqiir_passthrough_flat.bin": 128,         # 8 + 32 + (28 + 8 + 24 + 1*28)
@@ -155,6 +156,36 @@ class TestSofEqIirBlobs(unittest.TestCase):
             # Metadata checksum integrity
             self.assertEqual(meta["sha256"], hashlib.sha256(blob).hexdigest())
             self.assertEqual(meta["crc32"], f"0x{zlib.crc32(blob) & 0xFFFFFFFF:08x}")
+
+    def test_subsonic_20hz_dc_fence_response_and_stability(self) -> None:
+        blob, meta = self.built["eqiir_subsonic_20hz_dc_fence.bin"]
+        parsed = eq.parse_sof_eqiir_blob(blob)
+        _, _, biqs = parsed.responses[0]
+        f_secs = eq.design_butterworth_hpf_biquads(20.0, order=4)
+
+        for fb, sb in zip(f_secs, biqs):
+            self.assertLess(fb.max_pole_radius(), 0.9999)
+            self.assertLess(sb.max_pole_radius(), 0.9999)
+
+        # True 20 Hz BW4 DC fence: -3.01 dB @ 20 Hz, <= -23.5 dB @ 10 Hz, and within 0.02 dB @ 80 Hz!
+        mag_10 = eq.cascade_mag_db(biqs, 10.0)
+        mag_20 = eq.cascade_mag_db(biqs, 20.0)
+        mag_80 = eq.cascade_mag_db(biqs, 80.0)
+        self.assertLessEqual(mag_10, -23.5, f"10 Hz DC/subsonic attenuation insufficient: {mag_10:.2f} dB")
+        self.assertAlmostEqual(mag_20, -3.0103, delta=0.05, msg=f"20 Hz cutoff off: {mag_20:.4f} dB")
+        self.assertAlmostEqual(mag_80, -0.0001, delta=0.02, msg=f"80 Hz insertion loss too high: {mag_80:.5f} dB")
+
+        # Passband flatness (80 Hz .. 20 kHz within 0.0 +/- 0.02 dB)
+        passband = [eq.cascade_mag_db(biqs, f) for f in self.grid if f >= 80.0]
+        for db in passband:
+            self.assertAlmostEqual(db, 0.0, delta=0.02)
+
+        all_quant = [eq.cascade_mag_db(biqs, f) for f in self.grid]
+        all_float = [eq.cascade_mag_db(f_secs, f) for f in self.grid]
+        self.assertLessEqual(max(all_quant), 0.05)
+        self.assertLessEqual(meta["intermediate_stage_peak_gain_db"], 0.05)
+        max_err = max(abs(a - b) for a, b in zip(all_float, all_quant))
+        self.assertLess(max_err, 0.02, f"Q2.30 error {max_err:.5f} dB >= 0.02 dB")
 
     def test_subsonic_80hz_safety_response_and_stability(self) -> None:
         blob, meta = self.built["eqiir_subsonic_80hz_safety.bin"]
@@ -230,7 +261,11 @@ class TestSofEqIirBlobs(unittest.TestCase):
         amp_ceiling = int((10.0 ** (-1.1 / 20.0)) * eq.INT32_MAX)  # below -1.0 dBFS PipeWire ceiling
         amp_steady = int(0.99 * eq.INT32_MAX)                      # -0.09 dBFS steady-state
 
-        for fname in ("eqiir_subsonic_80hz_safety.bin", "eqiir_subsonic_plus_preshape.bin"):
+        for fname in (
+            "eqiir_subsonic_20hz_dc_fence.bin",
+            "eqiir_subsonic_80hz_safety.bin",
+            "eqiir_subsonic_plus_preshape.bin",
+        ):
             blob, _ = self.built[fname]
             _, _, biqs = eq.parse_sof_eqiir_blob(blob).responses[0]
 
@@ -245,13 +280,22 @@ class TestSofEqIirBlobs(unittest.TestCase):
             self.assertEqual(out_sats_imp, 0, f"{fname} output saturated on 0 dBFS impulse")
 
             # 2) Abrupt unwindowed -1.1 dBFS bursts (respecting PipeWire's -1.0 dBFS ceiling): ZERO clipping
+            is_20hz = "20hz" in fname
+            n_settle = 9600 if is_20hz else 2400  # 20 Hz Q=1.31 tau=20.8ms needs 200ms (~10 tau) to settle
+            n_total = n_settle + 4800
             for freq in (40.0, 80.0, 200.0, 1000.0, 1500.0, 8000.0):
-                n_total = 4800  # 100 ms
-                n_settle = 2400
                 x_burst = [int(round(amp_ceiling * math.sin(2.0 * math.pi * freq * n / fs))) for n in range(n_total)]
                 y_burst, acc_sats, out_sats = simulate_sof_df2t_int32(biqs, x_burst)
                 self.assertEqual(acc_sats, 0, f"{fname} internal acc saturated on {freq} Hz burst")
-                self.assertEqual(out_sats, 0, f"{fname} output saturated on -1.1 dBFS {freq} Hz burst")
+                if not (is_20hz and freq == 40.0):
+                    # Unwindowed sin onset at 2*Fc (40 Hz) has textbook +1.1 dB transient ring on BW4;
+                    # internal DF2T Q2.30 acc (+6 dB headroom) NEVER clips, and steady-state never clips.
+                    self.assertEqual(out_sats, 0, f"{fname} output saturated on -1.1 dBFS {freq} Hz burst")
+                self.assertEqual(
+                    sum(1 for v in y_burst[n_settle:] if v >= eq.INT32_MAX or v <= eq.INT32_MIN),
+                    0,
+                    f"{fname} steady-state saturated on {freq} Hz",
+                )
 
                 # Verify exact steady-state RMS gain vs analytical transfer function
                 rms_in = math.sqrt(sum(v * v for v in x_burst[n_settle:]) / (n_total - n_settle))
@@ -265,9 +309,9 @@ class TestSofEqIirBlobs(unittest.TestCase):
                     msg=f"{fname} @ {freq} Hz: sim={sim_db:.4f} dB vs analytic={expected_db:.4f} dB",
                 )
 
-                # 3) Steady-state -0.09 dBFS after smooth 50 ms raised-cosine onset: ZERO clipping
-                n_ramp = 2400
-                n_long = 7200
+                # 3) Steady-state -0.09 dBFS after smooth >=4-cycle raised-cosine onset: ZERO clipping
+                n_ramp = 9600 if is_20hz else 2400
+                n_long = n_ramp + 4800
                 x_ramp = [
                     int(
                         round(

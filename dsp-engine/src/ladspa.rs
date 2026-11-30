@@ -1,10 +1,13 @@
-//! LADSPA v1.1 Hard-Real-Time C ABI Export (`libxps17_studio_dsp.so`).
+//! LADSPA v1.1 Hard-Real-Time C ABI Export (`libxps17_studio_dsp.so`, `Studio Ultra v2.0`).
 //!
-//! ABI Contract (`COORDINATOR-NOTES.md`):
+//! ABI Contract:
 //! - UniqueID: `597201`
 //! - Label: `"xps17_studio_dsp"`
 //! - Properties: `LADSPA_PROPERTY_HARD_RT_CAPABLE` (`0x04`)
-//! - 14 Ports: 4 Audio (`In L`, `In R`, `Out L`, `Out R`) + 10 Control ports
+//! - 15 Ports:
+//!   - Ports `0..=3`:  4 Audio (`In L`, `In R`, `Out L`, `Out R`)
+//!   - Ports `4..=13`: 10 Input Control ports (100% backwards-compatible indices, names, and ranges!)
+//!   - Port `14`:      1 Output Control port `"latency"` (reports exact total sample delay for PipeWire!)
 //! - Strictly ZERO heap allocations inside `run()`
 //! - In-place buffer aliasing (`In L == Out L`, `In R == Out R`) is 100% safe
 
@@ -50,9 +53,9 @@ pub const LADSPA_HINT_DEFAULT_0: LadspaPortRangeHintDescriptor = 0x200;
 pub const LADSPA_HINT_DEFAULT_1: LadspaPortRangeHintDescriptor = 0x240;
 
 pub const LADSPA_UNIQUE_ID: c_ulong = 597201;
-pub const PORT_COUNT: usize = 14;
+pub const PORT_COUNT: usize = 15;
 
-// Port index constants
+// Port index constants (`0..=13` unchanged; Port `14` = standard LADSPA output `"latency"`)
 pub const PORT_IN_L: usize = 0;
 pub const PORT_IN_R: usize = 1;
 pub const PORT_OUT_L: usize = 2;
@@ -67,6 +70,7 @@ pub const PORT_SPATIAL_XTC: usize = 10;
 pub const PORT_DRIVE_DB: usize = 11;
 pub const PORT_CEILING_DBFS: usize = 12;
 pub const PORT_EXCURSION_GUARD: usize = 13;
+pub const PORT_LATENCY: usize = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -112,7 +116,7 @@ pub struct LadspaDescriptor {
 
 // Static NUL-terminated C strings
 const LABEL_CSTR: &[u8] = b"xps17_studio_dsp\0";
-const NAME_CSTR: &[u8] = b"XPS 17 9720 Studio Audio Engine\0";
+const NAME_CSTR: &[u8] = b"XPS 17 9720 Studio Ultra v2.0 Audio Engine\0";
 const MAKER_CSTR: &[u8] = b"XPS17 Studio Audio Engineering Stack\0";
 const COPYRIGHT_CSTR: &[u8] = b"MIT\0";
 
@@ -130,6 +134,7 @@ const PORT_NAME_10: &[u8] = b"Spatial XTC\0";
 const PORT_NAME_11: &[u8] = b"Drive (dB)\0";
 const PORT_NAME_12: &[u8] = b"Ceiling (dBFS)\0";
 const PORT_NAME_13: &[u8] = b"Excursion Guard\0";
+const PORT_NAME_14: &[u8] = b"latency\0";
 
 static PORT_DESCRIPTORS: [LadspaPortDescriptor; PORT_COUNT] = [
     LADSPA_PORT_INPUT | LADSPA_PORT_AUDIO,
@@ -146,6 +151,7 @@ static PORT_DESCRIPTORS: [LadspaPortDescriptor; PORT_COUNT] = [
     LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL,
     LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL,
     LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL,
+    LADSPA_PORT_OUTPUT | LADSPA_PORT_CONTROL,
 ];
 
 #[repr(transparent)]
@@ -167,6 +173,7 @@ static PORT_NAMES: SyncPortNames = SyncPortNames([
     PORT_NAME_11.as_ptr() as *const c_char,
     PORT_NAME_12.as_ptr() as *const c_char,
     PORT_NAME_13.as_ptr() as *const c_char,
+    PORT_NAME_14.as_ptr() as *const c_char,
 ]);
 
 static PORT_RANGE_HINTS: [LadspaPortRangeHint; PORT_COUNT] = [
@@ -273,6 +280,14 @@ static PORT_RANGE_HINTS: [LadspaPortRangeHint; PORT_COUNT] = [
         lower_bound: ControlParams::EXCURSION_GUARD_MIN,
         upper_bound: ControlParams::EXCURSION_GUARD_MAX,
     },
+    // 14: latency (OUTPUT | CONTROL, samples, 0.0..=65536.0)
+    LadspaPortRangeHint {
+        hint_descriptor: LADSPA_HINT_BOUNDED_BELOW
+            | LADSPA_HINT_BOUNDED_ABOVE
+            | LADSPA_HINT_INTEGER,
+        lower_bound: 0.0,
+        upper_bound: 65536.0,
+    },
 ];
 
 #[repr(transparent)]
@@ -308,6 +323,7 @@ struct LadspaInstance {
     out_l: *mut LadspaData,
     out_r: *mut LadspaData,
     controls: [*const LadspaData; 10],
+    latency_out: *mut LadspaData,
 }
 
 #[inline]
@@ -319,6 +335,13 @@ unsafe fn read_control_or(ptr: *const LadspaData, fallback: f32) -> f32 {
     }
 }
 
+#[inline]
+unsafe fn publish_latency(inst: &LadspaInstance) {
+    if !inst.latency_out.is_null() {
+        *inst.latency_out = inst.engine.total_latency_samples() as LadspaData;
+    }
+}
+
 unsafe extern "C" fn ladspa_instantiate(
     _descriptor: *const LadspaDescriptor,
     sample_rate: c_ulong,
@@ -326,7 +349,7 @@ unsafe extern "C" fn ladspa_instantiate(
     let fs = if sample_rate >= 8000 {
         sample_rate as f64
     } else {
-        48000.0
+        48_000.0
     };
     let inst = Box::new(LadspaInstance {
         engine: StudioDspEngine::new(fs),
@@ -335,6 +358,7 @@ unsafe extern "C" fn ladspa_instantiate(
         out_l: ptr::null_mut(),
         out_r: ptr::null_mut(),
         controls: [ptr::null(); 10],
+        latency_out: ptr::null_mut(),
     });
     Box::into_raw(inst) as LadspaHandle
 }
@@ -356,6 +380,10 @@ unsafe extern "C" fn ladspa_connect_port(
         p @ PORT_MODE..=PORT_EXCURSION_GUARD => {
             inst.controls[p - PORT_MODE] = data_location as *const LadspaData;
         }
+        PORT_LATENCY => {
+            inst.latency_out = data_location;
+            publish_latency(inst);
+        }
         _ => {}
     }
 }
@@ -366,13 +394,21 @@ unsafe extern "C" fn ladspa_activate(instance: LadspaHandle) {
     }
     let inst = &mut *(instance as *mut LadspaInstance);
     inst.engine.reset();
+    publish_latency(inst);
 }
 
 unsafe extern "C" fn ladspa_run(instance: LadspaHandle, sample_count: c_ulong) {
-    if instance.is_null() || sample_count == 0 {
+    if instance.is_null() {
         return;
     }
     let inst = &mut *(instance as *mut LadspaInstance);
+
+    // Always publish exact sample latency even on PipeWire `run(inst, 0)` latency probes!
+    publish_latency(inst);
+
+    if sample_count == 0 {
+        return;
+    }
     let frames = sample_count as usize;
 
     // If audio buffers are not fully connected, zero any connected output safely.
@@ -411,6 +447,7 @@ unsafe extern "C" fn ladspa_run(instance: LadspaHandle, sample_count: c_ulong) {
     // Aliasing-safe, strictly zero-allocation stereo processing.
     inst.engine
         .process_raw_ptrs(inst.in_l, inst.in_r, inst.out_l, inst.out_r, frames, &params);
+    publish_latency(inst);
 }
 
 unsafe extern "C" fn ladspa_deactivate(_instance: LadspaHandle) {

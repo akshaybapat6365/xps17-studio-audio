@@ -1,0 +1,200 @@
+Subject: [PATCH 1/4] ASoC: rt1316-sdw: apply BQ params in io_init under init_lock
+
+Apply platform biquad parameters in rt1316_io_init() as well as in
+rt1316_sdw_component_probe(), serialized under init_lock so neither
+amplifier misses its BQ table regardless of SoundWire attach order or
+clock-stop reset. Harden rt1316_sdw_parse_dt() against partial reads,
+non-multiple-of-3 counts, and repeated card binds, and take a runtime PM
+reference with pm_runtime_resume_and_get() + pm_runtime_mark_last_busy()
+during component probe late apply.
+
+---
+--- a/rt1316-sdw.c
++++ b/rt1316-sdw.c
+@@ -253,15 +253,29 @@
+ 	return 0;
+ }
+ 
+-static void rt1316_apply_bq_params(struct rt1316_sdw_priv *rt1316)
++static int rt1316_apply_bq_params(struct rt1316_sdw_priv *rt1316)
+ {
+ 	unsigned int i, reg, data;
++	int ret;
++
++	lockdep_assert_held(&rt1316->init_lock);
+ 
+ 	for (i = 0; i < rt1316->bq_params_cnt; i += 3) {
+ 		reg = rt1316->bq_params[i] | (rt1316->bq_params[i + 1] << 8);
+ 		data = rt1316->bq_params[i + 2];
+-		regmap_write(rt1316->regmap, reg, data);
++		ret = regmap_write(rt1316->regmap, reg, data);
++		if (ret < 0) {
++			dev_err(&rt1316->sdw_slave->dev,
++				"%s: failed to write BQ param %#x: %d\n",
++				__func__, reg, ret);
++			return ret;
++		}
+ 	}
++
++	dev_dbg(&rt1316->sdw_slave->dev, "%s: applied %u BQ params\n",
++		__func__, rt1316->bq_params_cnt / 3);
++
++	return 0;
+ }
+ 
+ static int rt1316_io_init(struct device *dev, struct sdw_slave *slave)
+@@ -271,6 +285,8 @@
+ 	if (rt1316->hw_init)
+ 		return 0;
+ 
++	guard(mutex)(&rt1316->init_lock);
++
+ 	regcache_cache_only(rt1316->regmap, false);
+ 	if (rt1316->first_hw_init) {
+ 		regcache_cache_bypass(rt1316->regmap, true);
+@@ -292,6 +308,15 @@
+ 	regmap_multi_reg_write(rt1316->regmap, rt1316_blind_write,
+ 		ARRAY_SIZE(rt1316_blind_write));
+ 
++	/*
++	 * The amplifier may have been reset or powered off since the BQ params
++	 * were last written, so apply them on every initialization once the
++	 * component probe has read them. Until then the component probe
++	 * applies them.
++	 */
++	if (rt1316->bq_params_cnt)
++		rt1316_apply_bq_params(rt1316);
++
+ 	if (rt1316->first_hw_init) {
+ 		regcache_cache_bypass(rt1316->regmap, false);
+ 		regcache_mark_dirty(rt1316->regmap);
+@@ -569,42 +594,81 @@
+ 
+ static int rt1316_sdw_parse_dt(struct rt1316_sdw_priv *rt1316, struct device *dev)
+ {
+-	int ret = 0;
++	unsigned char *params;
++	u32 cnt = 0;
++	int ret;
+ 
+-	device_property_read_u32(dev, "realtek,bq-params-cnt", &rt1316->bq_params_cnt);
+-	if (rt1316->bq_params_cnt) {
+-		rt1316->bq_params = devm_kzalloc(dev, rt1316->bq_params_cnt, GFP_KERNEL);
+-		if (!rt1316->bq_params) {
+-			dev_err(dev, "%s: Could not allocate bq_params memory\n", __func__);
+-			ret = -ENOMEM;
+-		} else {
+-			ret = device_property_read_u8_array(dev, "realtek,bq-params", rt1316->bq_params, rt1316->bq_params_cnt);
+-			if (ret < 0)
+-				dev_err(dev, "%s: Could not read list of realtek,bq-params\n", __func__);
+-		}
++	lockdep_assert_held(&rt1316->init_lock);
++
++	/* nothing is applied until this card's properties are read completely */
++	rt1316->bq_params_cnt = 0;
++
++	device_property_read_u32(dev, "realtek,bq-params-cnt", &cnt);
++	if (!cnt)
++		return 0;
++
++	if (cnt % 3) {
++		dev_err(dev, "%s: realtek,bq-params-cnt %u is not a multiple of 3\n",
++			__func__, cnt);
++		return -EINVAL;
+ 	}
+ 
+-	dev_dbg(dev, "bq_params_cnt=%d\n", rt1316->bq_params_cnt);
+-	return ret;
++	/* reuse the buffer of an earlier card probe instead of adding one */
++	params = devm_krealloc(dev, rt1316->bq_params, cnt, GFP_KERNEL);
++	if (!params) {
++		dev_err(dev, "%s: Could not allocate bq_params memory\n", __func__);
++		return -ENOMEM;
++	}
++	rt1316->bq_params = params;
++
++	ret = device_property_read_u8_array(dev, "realtek,bq-params", params, cnt);
++	if (ret < 0) {
++		dev_err(dev, "%s: Could not read list of realtek,bq-params\n", __func__);
++		return ret;
++	}
++
++	rt1316->bq_params_cnt = cnt;
++	dev_dbg(dev, "bq_params_cnt=%u\n", cnt);
++	return 0;
+ }
+ 
+ static int rt1316_sdw_component_probe(struct snd_soc_component *component)
+ {
+ 	struct rt1316_sdw_priv *rt1316 = snd_soc_component_get_drvdata(component);
++	bool initialized;
+ 	int ret;
+ 
+ 	rt1316->component = component;
+-	rt1316_sdw_parse_dt(rt1316, &rt1316->sdw_slave->dev);
+ 
+-	if (!rt1316->first_hw_init)
++	/*
++	 * The machine driver attaches the BQ params to the device just before
++	 * the card probes, so they cannot be read any earlier. Read them under
++	 * init_lock: if the amplifier has not been initialized yet,
++	 * rt1316_io_init() will see them and apply them; otherwise apply them
++	 * here.
++	 */
++	scoped_guard(mutex, &rt1316->init_lock) {
++		rt1316_sdw_parse_dt(rt1316, &rt1316->sdw_slave->dev);
++		initialized = rt1316->first_hw_init;
++	}
++
++	if (!initialized)
+ 		return 0;
+ 
+-	ret = pm_runtime_resume(component->dev);
++	ret = pm_runtime_resume_and_get(component->dev);
+ 	if (ret < 0 && ret != -EACCES)
+ 		return ret;
+ 
+-	/* apply BQ params */
+-	rt1316_apply_bq_params(rt1316);
++	/* if the amplifier is not attached, rt1316_io_init() applies them */
++	scoped_guard(mutex, &rt1316->init_lock) {
++		if (rt1316->hw_init && rt1316->bq_params_cnt)
++			rt1316_apply_bq_params(rt1316);
++	}
++
++	if (ret >= 0) {
++		pm_runtime_mark_last_busy(component->dev);
++		pm_runtime_put_autosuspend(component->dev);
++	}
+ 
+ 	return 0;
+ }
+@@ -666,6 +730,10 @@
+ 	rt1316->sdw_slave = slave;
+ 	rt1316->regmap = regmap;
+ 
++	ret = devm_mutex_init(dev, &rt1316->init_lock);
++	if (ret)
++		return ret;
++
+ 	regcache_cache_only(rt1316->regmap, true);
+ 
+ 	/*
+--- a/rt1316-sdw.h
++++ b/rt1316-sdw.h
+@@ -8,6 +8,7 @@
+ #ifndef __RT1316_SDW_H__
+ #define __RT1316_SDW_H__
+ 
++#include <linux/mutex.h>
+ #include <linux/regmap.h>
+ #include <linux/soundwire/sdw.h>
+ #include <linux/soundwire/sdw_type.h>
+@@ -45,6 +46,7 @@
+ 	struct sdw_bus_params params;
+ 	bool hw_init;
+ 	bool first_hw_init;
++	struct mutex init_lock; /* serializes io_init and the BQ params */
+ 	unsigned char *bq_params;
+ 	unsigned int bq_params_cnt;
+ };

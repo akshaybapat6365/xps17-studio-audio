@@ -17,7 +17,7 @@
 
 #define EXPECTED_UNIQUE_ID 597201UL
 #define EXPECTED_LABEL     "xps17_studio_dsp"
-#define EXPECTED_PORTS     14UL
+#define EXPECTED_PORTS     15UL
 #define SAMPLE_RATE        48000UL
 #define BLOCK_SIZE         128UL
 #define TWO_PI_F           6.28318530717958647692f
@@ -37,20 +37,21 @@ typedef struct {
 } ExpectedPort;
 
 static const ExpectedPort EXPECTED_SCHEMA[EXPECTED_PORTS] = {
-    { "In L",             LADSPA_PORT_INPUT  | LADSPA_PORT_AUDIO,   0,   0.0f,   0.0f, 0 },
-    { "In R",             LADSPA_PORT_INPUT  | LADSPA_PORT_AUDIO,   0,   0.0f,   0.0f, 0 },
-    { "Out L",            LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,   0,   0.0f,   0.0f, 0 },
-    { "Out R",            LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,   0,   0.0f,   0.0f, 0 },
-    { "Mode",             LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,   3.0f, 1 },
-    { "Volume (dB)",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1, -45.0f,   0.0f, 0 },
-    { "Bass Depth",       LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,   1.5f, 0 },
-    { "Physical Bass Hz", LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,  65.0f, 180.0f, 0 },
-    { "Warmth Body",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,   1.5f, 0 },
-    { "Stage Depth",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,   1.5f, 0 },
-    { "Spatial XTC",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,   1.0f, 0 },
-    { "Drive (dB)",       LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,  12.0f, 0 },
-    { "Ceiling (dBFS)",   LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,  -9.0f,  -0.3f, 0 },
-    { "Excursion Guard",  LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,   1.0f, 0 },
+    { "In L",             LADSPA_PORT_INPUT  | LADSPA_PORT_AUDIO,   0,   0.0f,     0.0f, 0 },
+    { "In R",             LADSPA_PORT_INPUT  | LADSPA_PORT_AUDIO,   0,   0.0f,     0.0f, 0 },
+    { "Out L",            LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,   0,   0.0f,     0.0f, 0 },
+    { "Out R",            LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,   0,   0.0f,     0.0f, 0 },
+    { "Mode",             LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,     3.0f, 1 },
+    { "Volume (dB)",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1, -45.0f,     0.0f, 0 },
+    { "Bass Depth",       LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,     1.5f, 0 },
+    { "Physical Bass Hz", LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,  65.0f,   180.0f, 0 },
+    { "Warmth Body",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,     1.5f, 0 },
+    { "Stage Depth",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,     1.5f, 0 },
+    { "Spatial XTC",      LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,     1.0f, 0 },
+    { "Drive (dB)",       LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,    12.0f, 0 },
+    { "Ceiling (dBFS)",   LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,  -9.0f,    -0.3f, 0 },
+    { "Excursion Guard",  LADSPA_PORT_INPUT  | LADSPA_PORT_CONTROL, 1,   0.0f,     1.0f, 0 },
+    { "latency",          LADSPA_PORT_OUTPUT | LADSPA_PORT_CONTROL, 1,   0.0f, 65536.0f, 1 },
 };
 
 int main(int argc, char **argv) {
@@ -169,10 +170,10 @@ int main(int argc, char **argv) {
             }
         }
     }
-    printf("[PASS] Descriptor metadata & all 14 port contracts verified (ID=%lu, Label=%s)\n",
+    printf("[PASS] Descriptor metadata & all 15 port contracts verified (ID=%lu, Label=%s)\n",
            desc->UniqueID, desc->Label);
 
-    /* 3. Instantiate and connect all 14 ports */
+    /* 3. Instantiate and connect all 15 ports */
     LADSPA_Handle inst = desc->instantiate(desc, SAMPLE_RATE);
     if (!inst) {
         dlclose(handle);
@@ -190,10 +191,11 @@ int main(int argc, char **argv) {
     LADSPA_Data ctrl_phys_bass_hz = 82.0f;
     LADSPA_Data ctrl_warmth = 1.0f;
     LADSPA_Data ctrl_stage = 0.85f;
-    LADSPA_Data ctrl_xtc = 0.0f;
+    LADSPA_Data ctrl_xtc = 0.28f;
     LADSPA_Data ctrl_drive = 7.0f;
-    LADSPA_Data ctrl_ceiling = -1.0f;
+    LADSPA_Data ctrl_ceiling = -0.8f;
     LADSPA_Data ctrl_excursion = 1.0f;
+    LADSPA_Data ctrl_latency = -1.0f;
 
     desc->connect_port(inst, 0, in_l);
     desc->connect_port(inst, 1, in_r);
@@ -209,10 +211,23 @@ int main(int argc, char **argv) {
     desc->connect_port(inst, 11, &ctrl_drive);
     desc->connect_port(inst, 12, &ctrl_ceiling);
     desc->connect_port(inst, 13, &ctrl_excursion);
+    desc->connect_port(inst, 14, &ctrl_latency);
 
     if (desc->activate) {
         desc->activate(inst);
     }
+    /* PipeWire zero-frame latency probe */
+    ctrl_latency = -1.0f;
+    desc->run(inst, 0UL);
+    if (!isfinite(ctrl_latency) || ctrl_latency < 384.0f || ctrl_latency > 4096.0f) {
+        fprintf(stderr, "LADSPA port 14 'latency' probe failed: got %.2f\n", ctrl_latency);
+        if (desc->deactivate) desc->deactivate(inst);
+        desc->cleanup(inst);
+        dlclose(handle);
+        return 1;
+    }
+    printf("[PASS] LADSPA port 14 'latency' probe verified: %.0f samples (%.2f ms @ 48 kHz)\n",
+           ctrl_latency, (double)ctrl_latency * 1000.0 / (double)SAMPLE_RATE);
 
     const float ceiling_lin = powf(10.0f, ctrl_ceiling / 20.0f);
     const float ceiling_tol = ceiling_lin + 1e-4f;
@@ -327,10 +342,11 @@ int main(int argc, char **argv) {
     printf("[PASS] In-place aliasing %lu frames: NaN=0, max=%.5f (<=%.5f), rms=%.4f\n",
            alias_frames, alias_max, ceiling_lin, alias_rms);
 
-    /* 6. NaN / +Inf / -Inf / Denormal injection + NULL control port resilience */
+    /* 6. NaN / +Inf / -Inf / Denormal injection + NULL control/latency port resilience */
     desc->connect_port(inst, 2, out_l);
     desc->connect_port(inst, 3, out_r);
-    desc->connect_port(inst, 5, NULL); /* Disconnect Volume (dB) -> must fall back safely */
+    desc->connect_port(inst, 5, NULL);  /* Disconnect Volume (dB) -> must fall back safely */
+    desc->connect_port(inst, 14, NULL); /* Disconnect latency output -> must NOT dereference NULL */
 
     for (unsigned long b = 0; b < 32UL; ++b) {
         for (unsigned long i = 0; i < BLOCK_SIZE; ++i) {

@@ -1,6 +1,6 @@
-//! Configuration, Studio Modes, Pure-Rust Stereo WAV I/O,
-//! Optional Lead 2 Acoustic Parameter/Kernel Loader, and
-//! Embedded XPS 17 9720 Minimum-Phase 4096-Tap FIR Synthesizer.
+//! Configuration, Studio Modes, Pure-Rust Stereo WAV I/O (`f32` & `f64`),
+//! Unified Lead 2 (`Studio Ultra v2.0`) Acoustic Parameter/Kernel Loader, and
+//! Embedded XPS 17 9720 Minimum-Phase Fallback FIR Synthesizer.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::bass::BassEngineParams;
 use crate::excursion::ExcursionParams;
 
-/// Default directory where Lead 2 (`acoustics-research`) stages finalized
+/// Default directory where `acoustics-research` stages finalized
 /// `dsp_params.json` and `kernels/xps17-studio-*.wav`.
 pub const DEFAULT_ACOUSTICS_DIR: &str =
     "/home/akshaybapat/project/xps17-studio-audio/acoustics-research";
@@ -17,10 +17,16 @@ pub const DEFAULT_ACOUSTICS_DIR: &str =
 /// Environment variable overriding the acoustics directory at runtime.
 pub const ACOUSTICS_DIR_ENV: &str = "XPS17_STUDIO_ACOUSTICS_DIR";
 
-/// Target FIR impulse length in taps at 48 kHz.
-pub const FIR_TAPS: usize = 4096;
+/// Maximum supported FIR impulse length in taps at 48 kHz (`32,768` taps = `682.67 ms`).
+pub const MAX_FIR_TAPS: usize = 32_768;
 
-/// FFT length used for real-cepstrum minimum-phase FIR construction (power of 2, >= 2 * FIR_TAPS).
+/// Target FIR impulse length in taps at 48 kHz (`Studio Ultra v2.0`: `32,768` taps).
+pub const FIR_TAPS: usize = MAX_FIR_TAPS;
+
+/// Embedded fallback synthesized minimum-phase FIR length when disk WAVs are absent.
+pub const FALLBACK_SYNTH_FIR_TAPS: usize = 4096;
+
+/// FFT length used for real-cepstrum minimum-phase fallback FIR construction.
 const CEPSTRUM_NFFT: usize = 8192;
 
 /// Four studio-calibrated operating modes exposed via LADSPA port 4 (`Mode`).
@@ -29,7 +35,7 @@ const CEPSTRUM_NFFT: usize = 8192;
 pub enum StudioMode {
     /// Mode 0: Flagship warm, deep, lush studio target.
     Deep = 0,
-    /// Mode 1: Cinema/wide balanced target with mono-anchored FDTR-XTC.
+    /// Mode 1: Cinema/wide balanced target with mono-anchored BACCH/FDTR-XTC.
     Spatial = 1,
     /// Mode 2: Harman/Olive studio neutral reference target.
     Reference = 2,
@@ -96,7 +102,7 @@ impl Default for StudioMode {
     }
 }
 
-/// Complete set of 10 LADSPA control parameters matching `COORDINATOR-NOTES.md`.
+/// Complete set of 10 LADSPA input control parameters (Ports `4..=13`, 100% backwards-compatible).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ControlParams {
     /// Port 4: `Mode` (0 = Deep, 1 = Spatial, 2 = Reference, 3 = Voice)
@@ -111,11 +117,11 @@ pub struct ControlParams {
     pub warmth_body: f32,
     /// Port 9: `Stage Depth` (`0.0 ..= 1.5`, default `0.85`)
     pub stage_depth: f32,
-    /// Port 10: `Spatial XTC` (`0.0 ..= 1.0`, default `0.0` Deep / `0.75` Spatial)
+    /// Port 10: `Spatial XTC` (`0.0 ..= 1.0`, default `0.28` Deep / `0.78` Spatial / `0.0` Ref/Voice)
     pub spatial_xtc: f32,
     /// Port 11: `Drive (dB)` (`0.0 ..= 12.0`, default `7.0`)
     pub drive_db: f32,
-    /// Port 12: `Ceiling (dBFS)` (`-9.0 ..= -0.3`, default `-1.0`)
+    /// Port 12: `Ceiling (dBFS)` (`-9.0 ..= -0.3`, default `-0.8`)
     pub ceiling_dbfs: f32,
     /// Port 13: `Excursion Guard` (`0.0 ..= 1.0`, default `1.0`)
     pub excursion_guard: f32,
@@ -141,7 +147,7 @@ impl ControlParams {
     pub const EXCURSION_GUARD_MIN: f32 = 0.0;
     pub const EXCURSION_GUARD_MAX: f32 = 1.0;
 
-    /// Studio-calibrated defaults per operating mode.
+    /// Studio Ultra (`v2.0`) calibrated defaults per operating mode.
     #[inline]
     pub fn for_mode(mode: StudioMode) -> Self {
         match mode {
@@ -152,9 +158,9 @@ impl ControlParams {
                 physical_bass_hz: 82.0,
                 warmth_body: 1.0,
                 stage_depth: 0.85,
-                spatial_xtc: 0.0,
+                spatial_xtc: 0.28,
                 drive_db: 7.0,
-                ceiling_dbfs: -1.0,
+                ceiling_dbfs: -0.8,
                 excursion_guard: 1.0,
             },
             StudioMode::Spatial => Self {
@@ -164,9 +170,9 @@ impl ControlParams {
                 physical_bass_hz: 85.0,
                 warmth_body: 0.90,
                 stage_depth: 1.15,
-                spatial_xtc: 0.75,
+                spatial_xtc: 0.78,
                 drive_db: 7.0,
-                ceiling_dbfs: -1.0,
+                ceiling_dbfs: -0.8,
                 excursion_guard: 1.0,
             },
             StudioMode::Reference => Self {
@@ -178,7 +184,7 @@ impl ControlParams {
                 stage_depth: 0.35,
                 spatial_xtc: 0.0,
                 drive_db: 5.5,
-                ceiling_dbfs: -1.0,
+                ceiling_dbfs: -0.8,
                 excursion_guard: 1.0,
             },
             StudioMode::Voice => Self {
@@ -190,7 +196,7 @@ impl ControlParams {
                 stage_depth: 0.15,
                 spatial_xtc: 0.0,
                 drive_db: 6.5,
-                ceiling_dbfs: -1.0,
+                ceiling_dbfs: -0.8,
                 excursion_guard: 1.0,
             },
         }
@@ -277,10 +283,10 @@ fn sanitize_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
 }
 
 // ============================================================================
-// Pure-Rust Stereo WAV Reader & Writer (IEEE float32/64 & PCM 16/24/32-bit)
+// Pure-Rust Stereo WAV Reader & Writer (`f32` and Full-Precision `f64`)
 // ============================================================================
 
-/// Decoded stereo WAV audio buffer.
+/// Decoded stereo WAV audio buffer (`f32`).
 #[derive(Debug, Clone)]
 pub struct StereoWav {
     pub sample_rate: u32,
@@ -288,15 +294,24 @@ pub struct StereoWav {
     pub right: Vec<f32>,
 }
 
-/// Reads a WAV file from disk into stereo `f32` channels (`[-1.0, 1.0]` nominal).
+/// Decoded stereo WAV audio buffer preserving full 64-bit IEEE float precision (`f64`).
+#[derive(Debug, Clone)]
+pub struct StereoWavF64 {
+    pub sample_rate: u32,
+    pub left: Vec<f64>,
+    pub right: Vec<f64>,
+}
+
+/// Reads a WAV file from disk into stereo `f64` channels (`[-1.0, 1.0]` nominal).
 ///
 /// Supports:
-/// - IEEE float32 (tag `3`) and IEEE float64 (tag `3`, 64-bit)
+/// - IEEE float64 (tag `3`, 64-bit) with full 53-bit mantissa preservation
+/// - IEEE float32 (tag `3`, 32-bit)
 /// - Signed integer PCM 16-bit, 24-bit, 32-bit (tag `1`)
 /// - `WAVE_FORMAT_EXTENSIBLE` (tag `0xFFFE`) wrapping PCM or IEEE float
 /// - Arbitrary RIFF chunks (`JUNK`, `LIST`, `fact`, `PEAK`, `bext`, etc.)
-/// - Mono inputs (duplicated to L=R) and multi-channel inputs (first 2 channels)
-pub fn read_wav_stereo<P: AsRef<Path>>(path: P) -> Result<StereoWav, String> {
+/// - Mono inputs (duplicated to `L == R`) and stereo/multi-channel inputs (ch0=L, ch1=R)
+pub fn read_wav_stereo_f64<P: AsRef<Path>>(path: P) -> Result<StereoWavF64, String> {
     let file = File::open(path.as_ref())
         .map_err(|e| format!("failed to open WAV '{}': {}", path.as_ref().display(), e))?;
     let mut reader = BufReader::new(file);
@@ -305,11 +320,11 @@ pub fn read_wav_stereo<P: AsRef<Path>>(path: P) -> Result<StereoWav, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read WAV '{}': {}", path.as_ref().display(), e))?;
 
-    decode_wav_stereo(&bytes)
+    decode_wav_stereo_f64(&bytes)
 }
 
-/// Decodes stereo `f32` audio from raw RIFF/WAVE bytes.
-pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoWav, String> {
+/// Decodes stereo `f64` audio from raw RIFF/WAVE bytes.
+pub fn decode_wav_stereo_f64(bytes: &[u8]) -> Result<StereoWavF64, String> {
     if bytes.len() < 12 {
         return Err("WAV too short (< 12 bytes)".to_string());
     }
@@ -349,7 +364,6 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoWav, String> {
             bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
 
             if raw_tag == 0xFFFE {
-                // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID starts at byte 24 of fmt payload.
                 if payload.len() < 40 {
                     return Err("WAVE_FORMAT_EXTENSIBLE fmt chunk truncated".to_string());
                 }
@@ -362,7 +376,6 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoWav, String> {
             data_slice = Some(payload);
         }
 
-        // RIFF chunks are word-aligned (padded to even byte boundary).
         let advance = chunk_size.saturating_add(chunk_size & 1);
         pos = pos.saturating_add(advance);
     }
@@ -403,10 +416,18 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoWav, String> {
 
     for frame_idx in 0..num_frames {
         let base = frame_idx * frame_bytes;
-        let l = decode_sample(&data[base..base + bytes_per_sample], audio_format, bits_per_sample);
+        let l = decode_sample_f64(
+            &data[base..base + bytes_per_sample],
+            audio_format,
+            bits_per_sample,
+        );
         let r = if ch >= 2 {
             let off = base + bytes_per_sample;
-            decode_sample(&data[off..off + bytes_per_sample], audio_format, bits_per_sample)
+            decode_sample_f64(
+                &data[off..off + bytes_per_sample],
+                audio_format,
+                bits_per_sample,
+            )
         } else {
             l
         };
@@ -414,30 +435,47 @@ pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoWav, String> {
         right.push(if r.is_finite() { r } else { 0.0 });
     }
 
-    Ok(StereoWav {
+    Ok(StereoWavF64 {
         sample_rate,
         left,
         right,
     })
 }
 
+/// Reads a WAV file from disk into stereo `f32` channels (`[-1.0, 1.0]` nominal).
+pub fn read_wav_stereo<P: AsRef<Path>>(path: P) -> Result<StereoWav, String> {
+    let w64 = read_wav_stereo_f64(path)?;
+    Ok(StereoWav {
+        sample_rate: w64.sample_rate,
+        left: w64.left.into_iter().map(|v| v as f32).collect(),
+        right: w64.right.into_iter().map(|v| v as f32).collect(),
+    })
+}
+
+/// Decodes stereo `f32` audio from raw RIFF/WAVE bytes.
+pub fn decode_wav_stereo(bytes: &[u8]) -> Result<StereoWav, String> {
+    let w64 = decode_wav_stereo_f64(bytes)?;
+    Ok(StereoWav {
+        sample_rate: w64.sample_rate,
+        left: w64.left.into_iter().map(|v| v as f32).collect(),
+        right: w64.right.into_iter().map(|v| v as f32).collect(),
+    })
+}
+
 #[inline]
-fn decode_sample(raw: &[u8], audio_format: u16, bits_per_sample: u16) -> f32 {
+fn decode_sample_f64(raw: &[u8], audio_format: u16, bits_per_sample: u16) -> f64 {
     match (audio_format, bits_per_sample) {
-        (1, 16) => i16::from_le_bytes([raw[0], raw[1]]) as f32 / 32768.0,
+        (1, 16) => i16::from_le_bytes([raw[0], raw[1]]) as f64 / 32768.0,
         (1, 24) => {
             let v = (raw[0] as i32) | ((raw[1] as i32) << 8) | ((raw[2] as i32) << 16);
-            // Arithmetic shift sign-extends bit 23 into bits 24..31.
             let signed = (v << 8) >> 8;
-            signed as f32 / 8388608.0
+            signed as f64 / 8388608.0
         }
-        (1, 32) => {
-            i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32 / 2147483648.0
-        }
-        (3, 32) => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        (1, 32) => i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64 / 2147483648.0,
+        (3, 32) => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
         (3, 64) => f64::from_le_bytes([
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-        ]) as f32,
+        ]),
         _ => 0.0,
     }
 }
@@ -472,7 +510,6 @@ pub fn write_wav_stereo_f32<P: AsRef<Path>>(
         .try_into()
         .map_err(|_| "WAV output exceeds 4 GiB RIFF limit".to_string())?;
 
-    // RIFF payload = "WAVE" (4) + "fmt " (8+18) + "fact" (8+4) + "data" (8+data_bytes)
     let riff_size: u32 = 4u32
         .checked_add(8 + 18)
         .and_then(|x| x.checked_add(8 + 4))
@@ -486,12 +523,10 @@ pub fn write_wav_stereo_f32<P: AsRef<Path>>(
 
     let write_err = |e: std::io::Error| format!("WAV write error '{}': {}", path_ref.display(), e);
 
-    // RIFF header
     w.write_all(b"RIFF").map_err(write_err)?;
     w.write_all(&riff_size.to_le_bytes()).map_err(write_err)?;
     w.write_all(b"WAVE").map_err(write_err)?;
 
-    // fmt chunk (18 bytes for IEEE float: includes cbSize = 0)
     w.write_all(b"fmt ").map_err(write_err)?;
     w.write_all(&18u32.to_le_bytes()).map_err(write_err)?;
     w.write_all(&3u16.to_le_bytes()).map_err(write_err)?; // WAVE_FORMAT_IEEE_FLOAT
@@ -499,15 +534,14 @@ pub fn write_wav_stereo_f32<P: AsRef<Path>>(
     w.write_all(&sample_rate.to_le_bytes()).map_err(write_err)?;
     w.write_all(&byte_rate.to_le_bytes()).map_err(write_err)?;
     w.write_all(&block_align.to_le_bytes()).map_err(write_err)?;
-    w.write_all(&bits_per_sample.to_le_bytes()).map_err(write_err)?;
-    w.write_all(&0u16.to_le_bytes()).map_err(write_err)?; // cbSize = 0
+    w.write_all(&bits_per_sample.to_le_bytes())
+        .map_err(write_err)?;
+    w.write_all(&0u16.to_le_bytes()).map_err(write_err)?;
 
-    // fact chunk (sample frames per channel)
     w.write_all(b"fact").map_err(write_err)?;
     w.write_all(&4u32.to_le_bytes()).map_err(write_err)?;
     w.write_all(&(n as u32).to_le_bytes()).map_err(write_err)?;
 
-    // data chunk
     w.write_all(b"data").map_err(write_err)?;
     w.write_all(&data_bytes.to_le_bytes()).map_err(write_err)?;
     for i in 0..n {
@@ -521,24 +555,51 @@ pub fn write_wav_stereo_f32<P: AsRef<Path>>(
 }
 
 // ============================================================================
-// Optional Lead 2 Parameter & Kernel Loader
+// Unified Studio Ultra v2.0 Parameter & True-Stereo 32,768-Tap Kernel Loader
 // ============================================================================
 
-/// Loaded or synthesized acoustic parameters and 4-mode stereo FIR kernels.
+/// Closed-loop loudness calibration parameters parsed from `dsp_params.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoudnessCalibration {
+    pub ref_phon: f64,
+    pub target_lufs: f64,
+    pub voice_target_lufs: f64,
+    pub reference_volume_db: f64,
+    pub silence_gate_lufs: f64,
+    pub auto_drive_min_db: f64,
+    pub auto_drive_max_db: f64,
+}
+
+impl Default for LoudnessCalibration {
+    fn default() -> Self {
+        Self {
+            ref_phon: 72.0,
+            target_lufs: -14.0,
+            voice_target_lufs: -16.0,
+            reference_volume_db: -12.0,
+            silence_gate_lufs: -58.0,
+            auto_drive_min_db: -3.0,
+            auto_drive_max_db: 8.5,
+        }
+    }
+}
+
+/// Loaded or synthesized acoustic parameters and 4-mode true-stereo `f64` FIR kernels.
 #[derive(Debug, Clone)]
 pub struct AcousticsBundle {
     pub excursion_params: ExcursionParams,
     pub bass_params: BassEngineParams,
-    /// Stereo FIR impulse responses `(ir_l, ir_r)` for slots `0..4` (`StudioMode`).
-    pub kernels: [(Vec<f32>, Vec<f32>); 4],
-    /// Whether each mode slot was loaded from Lead 2's external WAV kernel (`true`)
-    /// or synthesized from the measured XPS 17 9720 acoustic curve (`false`).
+    pub loudness_cal: LoudnessCalibration,
+    /// Stereo `f64` FIR impulse responses `(ir_l, ir_r)` up to `32,768` taps for slots `0..4`.
+    pub kernels: [(Vec<f64>, Vec<f64>); 4],
+    /// Whether each mode slot was loaded from external WAV kernel (`true`)
+    /// or synthesized from the embedded fallback XPS 17 9720 curve (`false`).
     pub kernel_from_disk: [bool; 4],
     /// Whether `dsp_params.json` was found and parsed successfully.
     pub params_from_disk: bool,
 }
 
-/// Resolves the Lead 2 acoustics directory (non-fatal if absent).
+/// Resolves the `acoustics-research` directory (non-fatal if absent).
 pub fn resolve_acoustics_dir() -> PathBuf {
     if let Ok(val) = std::env::var(ACOUSTICS_DIR_ENV) {
         let trimmed = val.trim();
@@ -549,33 +610,38 @@ pub fn resolve_acoustics_dir() -> PathBuf {
     PathBuf::from(DEFAULT_ACOUSTICS_DIR)
 }
 
-/// Loads optional Lead 2 `dsp_params.json` and `kernels/xps17-studio-*.wav`,
-/// gracefully falling back to calibrated defaults and synthesized 4096-tap
-/// minimum-phase XPS 17 9720 FIR kernels if any files are absent or invalid.
+/// Loads `dsp_params.json` and 2-ch (`h_L != h_R`) up-to-`32,768`-tap `kernels/xps17-studio-*.wav`,
+/// seamlessly falling back to 1-ch / `4,096`-tap WAVs or embedded minimum-phase kernels if absent.
 pub fn load_acoustics_bundle(sample_rate: f64) -> AcousticsBundle {
     let dir = resolve_acoustics_dir();
     let mut excursion_params = ExcursionParams::default();
     let mut bass_params = BassEngineParams::default();
+    let mut loudness_cal = LoudnessCalibration::default();
     let mut params_from_disk = false;
 
     let params_path = dir.join("dsp_params.json");
     if let Ok(text) = fs::read_to_string(&params_path) {
         if let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) {
-            apply_json_params(&root, &mut excursion_params, &mut bass_params);
+            apply_json_params(
+                &root,
+                &mut excursion_params,
+                &mut bass_params,
+                &mut loudness_cal,
+            );
             params_from_disk = true;
         }
     }
 
     let kernels_dir = dir.join("kernels");
     let mut kernel_from_disk = [false; 4];
-    let mut kernels_vec: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(4);
+    let mut kernels_vec: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(4);
 
     for mode in StudioMode::ALL {
         let slot = mode as usize;
         let kpath = kernels_dir.join(mode.kernel_filename());
-        if let Ok(wav) = read_wav_stereo(&kpath) {
+        if let Ok(wav) = read_wav_stereo_f64(&kpath) {
             if !wav.left.is_empty() && wav.left.len() == wav.right.len() {
-                let len = wav.left.len().min(FIR_TAPS);
+                let len = wav.left.len().min(MAX_FIR_TAPS);
                 let l = wav.left[..len].to_vec();
                 let r = wav.right[..len].to_vec();
                 kernels_vec.push((l, r));
@@ -583,8 +649,11 @@ pub fn load_acoustics_bundle(sample_rate: f64) -> AcousticsBundle {
                 continue;
             }
         }
-        // Fallback: synthesize genuine 4096-tap minimum-phase XPS 17 9720 FIR kernel
-        let ir = synthesize_xps17_min_phase_fir(mode, sample_rate);
+        // Fallback: synthesize 4096-tap minimum-phase XPS 17 9720 FIR kernel
+        let ir: Vec<f64> = synthesize_xps17_min_phase_fir(mode, sample_rate)
+            .into_iter()
+            .map(|v| v as f64)
+            .collect();
         kernels_vec.push((ir.clone(), ir));
     }
 
@@ -599,14 +668,13 @@ pub fn load_acoustics_bundle(sample_rate: f64) -> AcousticsBundle {
     AcousticsBundle {
         excursion_params,
         bass_params,
+        loudness_cal,
         kernels,
         kernel_from_disk,
         params_from_disk,
     }
 }
 
-/// Polymorphic safe JSON assignment helper so numeric fields of either `f32`/`f64`
-/// or fixed-size 1D/2D arrays are populated cleanly without panics or type fragility.
 trait AssignJsonField {
     fn assign_json_bounded(&mut self, val: &serde_json::Value, min: f64, max: f64);
 }
@@ -679,11 +747,15 @@ fn apply_json_params(
     root: &serde_json::Value,
     excursion: &mut ExcursionParams,
     bass: &mut BassEngineParams,
+    loudness: &mut LoudnessCalibration,
 ) {
-    // Excursion / Klippel woofer model parameters
+    // 1. Klippel electro-mechanical woofer model (`klippel_physics` preferred over legacy keys)
     apply_field(
         root,
         &[
+            &["klippel_physics", "f_tc"],
+            &["klippel_physics", "electro_mechanical_woofer", "f0_hz"],
+            &["excursion", "f_tc"],
             &["excursion", "f0_hz"],
             &["excursion_model", "f0_hz"],
             &["woofer", "f0_hz"],
@@ -691,20 +763,120 @@ fn apply_json_params(
         ],
         &mut excursion.f0_hz,
         80.0,
-        450.0,
+        550.0,
     );
     apply_field(
         root,
         &[
+            &["klippel_physics", "q_tc"],
+            &["klippel_physics", "Q_tc"],
+            &["klippel_physics", "electro_mechanical_woofer", "q_tc_cold"],
+            &["excursion", "q_tc"],
             &["excursion", "q_ts"],
             &["excursion", "q_m"],
             &["excursion_model", "q_ts"],
-            &["excursion_model", "q_m"],
             &["q_ts"],
         ],
         &mut excursion.q_ts,
         0.3,
         4.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "electro_mechanical_woofer", "q_mc"],
+            &["excursion", "q_mc"],
+        ],
+        &mut excursion.q_mc,
+        1.0,
+        40.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "peak_hz"],
+            &[
+                "klippel_physics",
+                "electro_mechanical_woofer",
+                "f_peak_displacement_hz",
+            ],
+            &["excursion", "peak_hz"],
+        ],
+        &mut excursion.peak_disp_hz,
+        120.0,
+        500.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "electro_mechanical_woofer", "re_ohm"],
+            &["excursion", "re_ohm"],
+        ],
+        &mut excursion.re_ohm,
+        1.0,
+        16.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "electro_mechanical_woofer", "le_henry"],
+            &["excursion", "le_henry"],
+        ],
+        &mut excursion.le_henry,
+        1.0e-6,
+        5.0e-3,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "electro_mechanical_woofer", "mms_kg"],
+            &["excursion", "mms_kg"],
+        ],
+        &mut excursion.mms_kg,
+        1.0e-5,
+        0.05,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "electro_mechanical_woofer", "bl0_tm"],
+            &["excursion", "bl0_tm"],
+        ],
+        &mut excursion.bl0_tm,
+        0.1,
+        10.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "electro_mechanical_woofer", "k0_n_per_m"],
+            &["excursion", "k0_n_per_m"],
+        ],
+        &mut excursion.k0_n_per_m,
+        50.0,
+        20_000.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "x_max_mm"],
+            &["klippel_physics", "electro_mechanical_woofer", "x_max_mm"],
+            &["excursion", "x_max_mm"],
+        ],
+        &mut excursion.x_max_mm,
+        0.10,
+        2.50,
+    );
+    apply_field(
+        root,
+        &[
+            &["klippel_physics", "x_safe_mm"],
+            &["klippel_physics", "electro_mechanical_woofer", "x_safe_mm"],
+            &["excursion", "x_safe_mm"],
+        ],
+        &mut excursion.x_safe_mm,
+        0.08,
+        2.20,
     );
     apply_field(
         root,
@@ -719,10 +891,49 @@ fn apply_json_params(
     );
     apply_field(
         root,
+        &[&[
+            "klippel_physics",
+            "electro_mechanical_woofer",
+            "klippel_nonlinear_margin",
+            "bl_drop_at_xmax_frac",
+        ]],
+        &mut excursion.bl_drop_at_xmax,
+        0.0,
+        0.65,
+    );
+    apply_field(
+        root,
+        &[&[
+            "klippel_physics",
+            "electro_mechanical_woofer",
+            "klippel_nonlinear_margin",
+            "kms_k1_at_xmax_frac",
+        ]],
+        &mut excursion.kms_k1_at_xmax,
+        -0.5,
+        0.8,
+    );
+    apply_field(
+        root,
+        &[&[
+            "klippel_physics",
+            "electro_mechanical_woofer",
+            "klippel_nonlinear_margin",
+            "kms_k2_at_xmax_frac",
+        ]],
+        &mut excursion.kms_k2_at_xmax,
+        0.0,
+        2.0,
+    );
+
+    // 2. BW4 Sliding HPF parameters
+    apply_field(
+        root,
         &[
-            &["excursion", "f_min_hz"],
+            &["sliding_hpf", "f_rest"],
             &["sliding_hpf", "f_min_hz"],
-            &["excursion_model", "f_min_hz"],
+            &["excursion", "f_rest"],
+            &["excursion", "f_min_hz"],
             &["f_min_hz"],
         ],
         &mut excursion.f_min_hz,
@@ -732,9 +943,10 @@ fn apply_json_params(
     apply_field(
         root,
         &[
-            &["excursion", "f_max_hz"],
+            &["sliding_hpf", "f_max"],
             &["sliding_hpf", "f_max_hz"],
-            &["excursion_model", "f_max_hz"],
+            &["excursion", "f_max"],
+            &["excursion", "f_max_hz"],
             &["f_max_hz"],
         ],
         &mut excursion.f_max_hz,
@@ -743,32 +955,180 @@ fn apply_json_params(
     );
     apply_field(
         root,
+        &[&["sliding_hpf", "q1"], &["excursion", "q1"]],
+        &mut excursion.hpf_q1,
+        0.4,
+        2.0,
+    );
+    apply_field(
+        root,
+        &[&["sliding_hpf", "q2"], &["excursion", "q2"]],
+        &mut excursion.hpf_q2,
+        0.4,
+        2.5,
+    );
+    apply_field(
+        root,
         &[
+            &["sliding_hpf", "envelope_attack_ms"],
             &["excursion", "attack_ms"],
             &["sliding_hpf", "attack_ms"],
-            &["excursion_attack_ms"],
         ],
         &mut excursion.attack_ms,
-        0.5,
+        0.2,
         100.0,
     );
     apply_field(
         root,
         &[
             &["excursion", "release_ms"],
+            &["sliding_hpf", "envelope_release_slow_ms"],
             &["sliding_hpf", "release_ms"],
-            &["excursion_release_ms"],
         ],
         &mut excursion.release_ms,
         10.0,
         1500.0,
     );
+    apply_field(
+        root,
+        &[
+            &["sliding_hpf", "lookahead_ms"],
+            &["excursion", "lookahead_ms"],
+        ],
+        &mut excursion.lookahead_ms,
+        0.2,
+        4.0,
+    );
 
-    // 3-band missing-fundamental psychoacoustic bass & chest warmth parameters
+    // 3. 2-Node Thermal Protection Model (Voice Coil + Magnet/Chassis)
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "r_dc_ohm"],
+            &["klippel_physics", "thermal_protection_model", "r_dc_ohm"],
+            &["klippel_physics", "r_dc_ohm"],
+        ],
+        &mut excursion.r_dc_ohm,
+        2.0,
+        16.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "alpha_cu"],
+            &["thermal_protection_model", "alpha_cu_per_k"],
+            &["klippel_physics", "alpha_cu"],
+        ],
+        &mut excursion.alpha_cu,
+        0.001,
+        0.01,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "tau_vc_s"],
+            &["klippel_physics", "thermal_protection_model", "tau_vc_s"],
+        ],
+        &mut excursion.tau_vc_s,
+        0.2,
+        15.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "tau_mag_s"],
+            &["klippel_physics", "thermal_protection_model", "tau_mag_s"],
+        ],
+        &mut excursion.tau_mag_s,
+        5.0,
+        240.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "r_th_vc_k_per_w"],
+            &[
+                "klippel_physics",
+                "thermal_protection_model",
+                "r_th_vc_k_per_w",
+            ],
+        ],
+        &mut excursion.r_th_vc_k_per_w,
+        2.0,
+        60.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "r_th_mag_k_per_w"],
+            &[
+                "klippel_physics",
+                "thermal_protection_model",
+                "r_th_mag_k_per_w",
+            ],
+        ],
+        &mut excursion.r_th_mag_k_per_w,
+        2.0,
+        60.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "t_ambient_c"],
+            &[
+                "klippel_physics",
+                "thermal_protection_model",
+                "t_ambient_c",
+            ],
+        ],
+        &mut excursion.t_ambient_c,
+        15.0,
+        60.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "t_soft_c"],
+            &["thermal_protection_model", "t_knee_c"],
+            &["klippel_physics", "thermal_protection_model", "t_soft_c"],
+        ],
+        &mut excursion.t_soft_c,
+        55.0,
+        110.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "t_hard_c"],
+            &["thermal_protection_model", "t_limit_c"],
+            &["klippel_physics", "thermal_protection_model", "t_hard_c"],
+        ],
+        &mut excursion.t_hard_c,
+        70.0,
+        130.0,
+    );
+    apply_field(
+        root,
+        &[
+            &["thermal_protection_model", "max_thermal_gain_reduction_db"],
+            &[
+                "klippel_physics",
+                "thermal_protection_model",
+                "max_thermal_gain_reduction_db",
+            ],
+        ],
+        &mut excursion.max_thermal_gr_db,
+        -18.0,
+        0.0,
+    );
+
+    // 4. 3-Band Analytic-Signal Hilbert Bass & Warmth Body parameters
+    // NOTE: harmonic_weights allows negative signs (`-1.0` Band-3 polarity for constructive 270 Hz sum!).
     apply_field(
         root,
         &[
             &["bass", "mono_crossover_hz"],
+            &["spatial", "bass_mono_crossover_hz"],
             &["psychoacoustic_bass", "mono_crossover_hz"],
             &["mono_crossover_hz"],
         ],
@@ -790,12 +1150,13 @@ fn apply_json_params(
     apply_field(
         root,
         &[
+            &["bass", "orthogonal_chebyshev_l2_weights"],
             &["bass", "harmonic_weights"],
             &["psychoacoustic_bass", "harmonic_weights"],
             &["harmonic_weights"],
         ],
         &mut bass.harmonic_weights,
-        0.0,
+        -2.0,
         2.0,
     );
     apply_field(
@@ -864,15 +1225,65 @@ fn apply_json_params(
         0.0,
         10.0,
     );
+
+    // 5. Closed-loop BS.1770-5 + ISO 226:2023 Loudness calibration
+    apply_field(
+        root,
+        &[&["loudness", "ref_phon"], &["loudness", "reference_phon"]],
+        &mut loudness.ref_phon,
+        55.0,
+        85.0,
+    );
+    apply_field(
+        root,
+        &[&["loudness", "target_lufs"]],
+        &mut loudness.target_lufs,
+        -24.0,
+        -9.0,
+    );
+    apply_field(
+        root,
+        &[&["loudness", "voice_target_lufs"]],
+        &mut loudness.voice_target_lufs,
+        -24.0,
+        -10.0,
+    );
+    apply_field(
+        root,
+        &[&["loudness", "reference_volume_db"]],
+        &mut loudness.reference_volume_db,
+        -30.0,
+        0.0,
+    );
+    apply_field(
+        root,
+        &[&["loudness", "silence_gate_lufs"]],
+        &mut loudness.silence_gate_lufs,
+        -75.0,
+        -40.0,
+    );
+    if let Some(arr) = lookup_first(root, &[&["loudness", "auto_drive_bounds_db"]])
+        .and_then(|v| v.as_array())
+    {
+        if arr.len() >= 2 {
+            if let Some(lo) = arr[0].as_f64() {
+                if lo.is_finite() {
+                    loudness.auto_drive_min_db = lo.clamp(-12.0, 0.0);
+                }
+            }
+            if let Some(hi) = arr[1].as_f64() {
+                if hi.is_finite() {
+                    loudness.auto_drive_max_db = hi.clamp(0.0, 12.0);
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
-// Embedded XPS 17 9720 Minimum-Phase 4096-Tap Studio FIR Synthesizer
+// Embedded XPS 17 9720 Minimum-Phase 4096-Tap Fallback FIR Synthesizer
 // ============================================================================
 
-/// Measured Dell XPS 17 9720 stock acoustic response (Blue Yeti X, 455 sweeps,
-/// 0.076 dB repeatability, `/home/akshaybapat/project/omarchy-audio-tune/REPORT.md`),
-/// referenced to 1.0 kHz = 0.0 dB.
 const XPS17_MEASURED_ANCHORS: &[(f64, f64)] = &[
     (20.0, -34.0),
     (50.0, -28.0),
@@ -899,7 +1310,6 @@ const XPS17_MEASURED_ANCHORS: &[(f64, f64)] = &[
 
 fn mode_target_anchors(mode: StudioMode) -> &'static [(f64, f64)] {
     match mode {
-        // Warm, deep, lush studio target (rich upper-bass/low-mid, smooth non-fatiguing presence)
         StudioMode::Deep => &[
             (20.0, 0.0),
             (150.0, 2.8),
@@ -915,7 +1325,6 @@ fn mode_target_anchors(mode: StudioMode) -> &'static [(f64, f64)] {
             (14000.0, -3.2),
             (20000.0, -5.0),
         ],
-        // Balanced wide cinematic target (crisp pinna cues at 6-10 kHz for FDTR-XTC localization)
         StudioMode::Spatial => &[
             (20.0, 0.0),
             (150.0, 1.8),
@@ -931,7 +1340,6 @@ fn mode_target_anchors(mode: StudioMode) -> &'static [(f64, f64)] {
             (16000.0, -3.0),
             (20000.0, -4.8),
         ],
-        // Harman/Olive studio neutral nearfield target
         StudioMode::Reference => &[
             (20.0, 0.0),
             (150.0, 1.0),
@@ -945,7 +1353,6 @@ fn mode_target_anchors(mode: StudioMode) -> &'static [(f64, f64)] {
             (16000.0, -2.6),
             (20000.0, -4.0),
         ],
-        // Ultra-clear vocal/podcast target (tames boxiness, elevates 2.5-4.5 kHz intelligibility)
         StudioMode::Voice => &[
             (20.0, -4.0),
             (150.0, -2.5),
@@ -983,10 +1390,8 @@ fn log_interp(anchors: &[(f64, f64)], freq_hz: f64) -> f64 {
     anchors[last].1
 }
 
-/// Synthesizes a 4096-tap minimum-phase studio FIR correction kernel for the Dell XPS 17 9720
-/// using the real-cepstrum Hilbert-transform method (Oppenheim & Schafer).
-///
-/// Runs ONLY during initialization (never on the audio thread).
+/// Synthesizes a 4096-tap minimum-phase studio FIR fallback kernel for the Dell XPS 17 9720.
+/// Runs ONLY during initialization when disk kernels are absent (never on the audio thread).
 pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec<f32> {
     let fs = if sample_rate.is_finite() && sample_rate >= 8000.0 {
         sample_rate
@@ -997,7 +1402,6 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
     let half = nfft / 2;
     let target = mode_target_anchors(mode);
 
-    // 1. Raw target - measured correction in dB on linear FFT grid
     let mut raw_corr = vec![0.0f64; half + 1];
     let mut freqs = vec![0.0f64; half + 1];
     for k in 0..=half {
@@ -1009,9 +1413,8 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         raw_corr[k] = tgt_db - meas_db;
     }
 
-    // 2. Smooth correction (~1/6 octave log-frequency window) and bound to safe acoustic rails
     let mut corr_db = vec![0.0f64; half + 1];
-    let half_band_ratio = 2.0_f64.powf(1.0 / 12.0); // +/- 1/12 oct = 1/6 oct span
+    let half_band_ratio = 2.0_f64.powf(1.0 / 12.0);
     let df = fs / (nfft as f64);
     for k in 0..=half {
         let f = freqs[k];
@@ -1026,27 +1429,26 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
                 sum += raw_corr[j];
                 cnt += 1;
             }
-            corr_db[k] = if cnt > 0 { sum / (cnt as f64) } else { raw_corr[k] };
+            corr_db[k] = if cnt > 0 {
+                sum / (cnt as f64)
+            } else {
+                raw_corr[k]
+            };
         }
-        // Raw correction rails before loudness normalization
         corr_db[k] = corr_db[k].clamp(-12.0, 8.0);
     }
 
-    // 3. Taper safely outside the trustworthy speaker band:
-    //    - Below 160 Hz, taper smoothly toward 0.0 dB by 80 Hz so the FIR NEVER boosts
-    //      sub-bass into woofer over-excursion and NEVER fights Stage 1's Klippel sliding HPF!
-    //    - Above 14.5 kHz, taper smoothly toward 0.0 dB at Nyquist.
     let k_160 = ((160.0 / df).round() as usize).clamp(1, half);
     let edge_lo = corr_db[k_160].min(6.0);
     let log_80 = 80.0_f64.ln();
     let log_160 = 160.0_f64.ln();
     for k in 0..k_160 {
         let f = freqs[k];
+        let floor_db = if mode == StudioMode::Voice { -3.0 } else { 0.0 };
         if f <= 80.0 {
-            corr_db[k] = if mode == StudioMode::Voice { -3.0 } else { 0.0 };
+            corr_db[k] = floor_db;
         } else {
             let t = ((f.ln() - log_80) / (log_160 - log_80)).clamp(0.0, 1.0);
-            let floor_db = if mode == StudioMode::Voice { -3.0 } else { 0.0 };
             corr_db[k] = floor_db + t * (edge_lo - floor_db);
         }
     }
@@ -1061,7 +1463,6 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         }
     }
 
-    // 4. Pink-weighted 0 dB loudness-neutral anchor over 100 Hz .. 16 kHz
     let mut pink_num = 0.0;
     let mut pink_den = 0.0;
     for k in 1..=half {
@@ -1081,7 +1482,6 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         *c = (*c - pink_mean).clamp(-12.0, 4.0);
     }
 
-    // 5. Real-cepstrum minimum-phase construction
     let mut buf = vec![(0.0f64, 0.0f64); nfft];
     for k in 0..=half {
         let mag = 10.0_f64.powf(corr_db[k] / 20.0).max(1e-6);
@@ -1092,9 +1492,8 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         }
     }
 
-    fft_in_place(&mut buf, true); // real cepstrum
+    fft_in_place(&mut buf, true);
 
-    // Fold anticausal cepstrum onto causal side for minimum phase
     buf[0].1 = 0.0;
     for k in 1..half {
         buf[k] = (buf[k].0 * 2.0, 0.0);
@@ -1104,7 +1503,7 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         buf[k] = (0.0, 0.0);
     }
 
-    fft_in_place(&mut buf, false); // complex log minimum-phase spectrum
+    fft_in_place(&mut buf, false);
 
     for bin in &mut buf {
         let r = bin.0.exp();
@@ -1112,13 +1511,12 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         *bin = (r * c, r * s);
     }
 
-    fft_in_place(&mut buf, true); // minimum-phase impulse response
+    fft_in_place(&mut buf, true);
 
-    // Truncate to FIR_TAPS with cosine half-Hann tail fade
-    let mut taps = vec![0.0f64; FIR_TAPS];
-    let fade = FIR_TAPS / 8;
-    let fade_start = FIR_TAPS - fade;
-    for i in 0..FIR_TAPS {
+    let mut taps = vec![0.0f64; FALLBACK_SYNTH_FIR_TAPS];
+    let fade = FALLBACK_SYNTH_FIR_TAPS / 8;
+    let fade_start = FALLBACK_SYNTH_FIR_TAPS - fade;
+    for i in 0..FALLBACK_SYNTH_FIR_TAPS {
         let w = if i < fade_start {
             1.0
         } else {
@@ -1128,11 +1526,10 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         taps[i] = buf[i].0 * w;
     }
 
-    // 6. Final realized pink-weighted 0 dB trim
     for bin in &mut buf {
         *bin = (0.0, 0.0);
     }
-    for i in 0..FIR_TAPS {
+    for i in 0..FALLBACK_SYNTH_FIR_TAPS {
         buf[i].0 = taps[i];
     }
     fft_in_place(&mut buf, false);
@@ -1141,7 +1538,9 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
     for k in 1..=half {
         let f = freqs[k];
         if (100.0..=16000.0).contains(&f) {
-            let mag = (buf[k].0 * buf[k].0 + buf[k].1 * buf[k].1).sqrt().max(1e-9);
+            let mag = (buf[k].0 * buf[k].0 + buf[k].1 * buf[k].1)
+                .sqrt()
+                .max(1e-9);
             let db = 20.0 * mag.log10();
             let w = 1.0 / f;
             r_num += db * w;
@@ -1159,12 +1558,10 @@ pub fn synthesize_xps17_min_phase_fir(mode: StudioMode, sample_rate: f64) -> Vec
         .collect()
 }
 
-/// Iterative in-place radix-2 Cooley-Tukey FFT/IFFT (`inverse = true` divides by `N`).
 fn fft_in_place(buf: &mut [(f64, f64)], inverse: bool) {
     let n = buf.len();
     debug_assert!(n.is_power_of_two());
 
-    // Bit-reversal permutation
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -1229,6 +1626,14 @@ mod tests {
         assert_eq!(StudioMode::from_f32(9.0), StudioMode::Voice);
         assert_eq!(StudioMode::from_f32(f32::NAN), StudioMode::Deep);
 
+        let deep = ControlParams::for_mode(StudioMode::Deep);
+        assert!((deep.spatial_xtc - 0.28).abs() < 1e-6);
+        assert!((deep.ceiling_dbfs - (-0.8)).abs() < 1e-6);
+        let spatial = ControlParams::for_mode(StudioMode::Spatial);
+        assert!((spatial.spatial_xtc - 0.78).abs() < 1e-6);
+        assert_eq!(ControlParams::for_mode(StudioMode::Reference).spatial_xtc, 0.0);
+        assert_eq!(ControlParams::for_mode(StudioMode::Voice).spatial_xtc, 0.0);
+
         let mut p = ControlParams::for_mode(StudioMode::Spatial);
         p.volume_db = f32::NAN;
         p.bass_depth = 99.0;
@@ -1244,9 +1649,8 @@ mod tests {
     #[test]
     fn test_wav_f32_roundtrip_and_synth_min_phase_fir() {
         let ir = synthesize_xps17_min_phase_fir(StudioMode::Deep, 48_000.0);
-        assert_eq!(ir.len(), FIR_TAPS);
+        assert_eq!(ir.len(), FALLBACK_SYNTH_FIR_TAPS);
         assert!(ir.iter().all(|v| v.is_finite()));
-        // Minimum-phase energy must be heavily concentrated in the causal prefix (first 256 taps)
         let e_early: f64 = ir[..256].iter().map(|&x| (x as f64) * (x as f64)).sum();
         let e_total: f64 = ir.iter().map(|&x| (x as f64) * (x as f64)).sum();
         assert!(
@@ -1260,24 +1664,49 @@ mod tests {
         let back = read_wav_stereo(&tmp).expect("read wav");
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(back.sample_rate, 48_000);
-        assert_eq!(back.left.len(), FIR_TAPS);
+        assert_eq!(back.left.len(), FALLBACK_SYNTH_FIR_TAPS);
         assert_eq!(back.left, ir);
         assert_eq!(back.right, ir);
     }
 
     #[test]
-    fn test_load_acoustics_bundle_loads_lead2_kernels_when_present() {
+    fn test_load_acoustics_bundle_loads_32k_kernels_and_v2_params() {
         let bundle = load_acoustics_bundle(48_000.0);
         for slot in 0..4 {
-            assert_eq!(bundle.kernels[slot].0.len(), FIR_TAPS);
-            assert_eq!(bundle.kernels[slot].1.len(), FIR_TAPS);
+            assert!(!bundle.kernels[slot].0.is_empty());
+            assert_eq!(bundle.kernels[slot].0.len(), bundle.kernels[slot].1.len());
+            assert!(bundle.kernels[slot].0.len() <= MAX_FIR_TAPS);
             assert!(bundle.kernels[slot].0.iter().all(|v| v.is_finite()));
             assert!(bundle.kernels[slot].1.iter().all(|v| v.is_finite()));
         }
-        // If Lead 2's kernels exist on disk, verify all 4 loaded from disk
-        let kdir = resolve_acoustics_dir().join("kernels");
+        let dir = resolve_acoustics_dir();
+        if dir.join("dsp_params.json").exists() {
+            assert!(bundle.params_from_disk);
+            assert!((bundle.excursion_params.f0_hz - 390.0).abs() < 1.0);
+            assert!((bundle.excursion_params.q_ts - 1.48).abs() < 0.05);
+            assert!((bundle.excursion_params.peak_disp_hz - 342.54).abs() < 1.0);
+            assert!((bundle.excursion_params.f_min_hz - 82.0).abs() < 0.5);
+            assert!((bundle.excursion_params.f_max_hz - 158.0).abs() < 0.5);
+            assert!((bundle.excursion_params.tau_vc_s - 1.5).abs() < 0.05);
+            assert!((bundle.excursion_params.tau_mag_s - 40.0).abs() < 0.5);
+            assert!(
+                bundle.bass_params.harmonic_weights[2][0] < -0.5,
+                "Band 3 polarity must stay negative (-1.0), got {}",
+                bundle.bass_params.harmonic_weights[2][0]
+            );
+        }
+        let kdir = dir.join("kernels");
         if kdir.join("xps17-studio-deep.wav").exists() {
             assert_eq!(bundle.kernel_from_disk, [true, true, true, true]);
+            assert_eq!(bundle.kernels[0].0.len(), 32_768);
+            // Verify true stereo (h_L != h_R)
+            let max_diff = bundle.kernels[0]
+                .0
+                .iter()
+                .zip(bundle.kernels[0].1.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_diff > 1e-4, "expected true-stereo h_L != h_R kernel");
         }
     }
 }

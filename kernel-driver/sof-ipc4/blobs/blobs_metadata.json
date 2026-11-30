@@ -10,9 +10,136 @@
     "kcontrol_max_bytes": 1024
   },
   "blobs": {
+    "eqiir_subsonic_20hz_dc_fence.bin": {
+      "filename": "eqiir_subsonic_20hz_dc_fence.bin",
+      "description": "4th-order Butterworth 20 Hz subsonic DC/rumble fence (2 cascaded DF2T biquads, lowest-Q first) \u2014 -0.0001 dB at 80 Hz (prevents both 80 Hz double-cut and SOF IPC4 default 100 Hz HPF fallback)",
+      "bypass": false,
+      "sample_rate_hz": 48000,
+      "total_size_bytes": 156,
+      "tlv_type": 3,
+      "tlv_length_bytes": 148,
+      "abi_magic": "0x34464f53",
+      "abi_version": "3.26.0",
+      "abi_version_hex": "0x0301a000",
+      "param_id": 0,
+      "payload_size_bytes": 116,
+      "channels_in_config": 2,
+      "number_of_responses": 1,
+      "assign_response": [
+        0,
+        0
+      ],
+      "num_sections": 2,
+      "max_pole_radius": 0.99899864,
+      "peak_gain_db": 0.0,
+      "intermediate_stage_peak_gain_db": 0.0,
+      "max_quantization_error_db_20hz_20khz": 0.00236,
+      "response_db": {
+        "10Hz": -24.10852,
+        "20Hz": -3.01266,
+        "25Hz": -0.67512,
+        "40Hz": -0.01759,
+        "60Hz": -0.00097,
+        "80Hz": -0.00024,
+        "100Hz": -0.00013,
+        "200Hz": -3e-05,
+        "500Hz": -0.0,
+        "1000Hz": -0.0,
+        "1500Hz": -0.0,
+        "5000Hz": -0.0,
+        "10000Hz": -0.0,
+        "20000Hz": 0.0
+      },
+      "crc32": "0xc27fd81e",
+      "sha256": "a1315c05d84ade1101d086e77770da3bf62787e1ac07d81b5a3edebf8505ca48",
+      "sections": [
+        {
+          "name": "butterworth_hpf_4th_20.0hz_sec0_Q0.5412",
+          "float_coeffs": {
+            "b0": 0.9975854184988753,
+            "b1": -1.9951708369977506,
+            "b2": 0.9975854184988753,
+            "a1": -1.9951674183225132,
+            "a2": 0.9951742556729881
+          },
+          "sof_df2t_int32": {
+            "a2": -1068560220,
+            "a1": 2142294703,
+            "b2": 536852502,
+            "b1": -1073705003,
+            "b0": 536852502,
+            "output_shift": 0,
+            "output_gain": 32690
+          },
+          "float_max_pole_radius": 0.99758421,
+          "quant_max_pole_radius": 0.99758421,
+          "quant_poles": [
+            [
+              0.99758371,
+              0.00099919
+            ],
+            [
+              0.99758371,
+              -0.00099919
+            ]
+          ],
+          "float_poles": [
+            [
+              0.99758371,
+              0.00099944
+            ],
+            [
+              0.99758371,
+              -0.00099944
+            ]
+          ]
+        },
+        {
+          "name": "butterworth_hpf_4th_20.0hz_sec1_Q1.3066",
+          "float_coeffs": {
+            "b0": 0.998997429226593,
+            "b1": -1.997994858453186,
+            "b2": 0.998997429226593,
+            "a1": -1.9979914349390586,
+            "a2": 0.9979982819673132
+          },
+          "sof_df2t_int32": {
+            "a2": -1071592496,
+            "a1": 2145326968,
+            "b2": 537612378,
+            "b1": -1075224756,
+            "b0": 537612378,
+            "output_shift": 0,
+            "output_gain": 32690
+          },
+          "float_max_pole_radius": 0.99899864,
+          "quant_max_pole_radius": 0.99899864,
+          "quant_poles": [
+            [
+              0.99899572,
+              0.0024163
+            ],
+            [
+              0.99899572,
+              -0.0024163
+            ]
+          ],
+          "float_poles": [
+            [
+              0.99899572,
+              0.00241629
+            ],
+            [
+              0.99899572,
+              -0.00241629
+            ]
+          ]
+        }
+      ]
+    },
     "eqiir_subsonic_80hz_safety.bin": {
       "filename": "eqiir_subsonic_80hz_safety.bin",
-      "description": "4th-order Butterworth 80 Hz subsonic safety HPF (2 cascaded DF2T biquads, lowest-Q first) \u2014 hardware woofer excursion floor",
+      "description": "4th-order Butterworth 80 Hz subsonic safety HPF (2 cascaded DF2T biquads, lowest-Q first) \u2014 legacy standalone woofer floor",
       "bypass": false,
       "sample_rate_hz": 48000,
       "total_size_bytes": 156,
@@ -35,12 +162,14 @@
       "intermediate_stage_peak_gain_db": 0.0,
       "max_quantization_error_db_20hz_20khz": 0.002411,
       "response_db": {
-        "20Hz": -48.1628,
-        "40Hz": -24.099,
-        "60Hz": -10.4093,
-        "80Hz": -3.0102,
-        "100Hz": -0.6735,
-        "200Hz": -0.0028,
+        "10Hz": -72.23797,
+        "20Hz": -48.16275,
+        "25Hz": -40.41113,
+        "40Hz": -24.09896,
+        "60Hz": -10.40933,
+        "80Hz": -3.01015,
+        "100Hz": -0.67346,
+        "200Hz": -0.00282,
         "500Hz": 0.0,
         "1000Hz": 0.0,
         "1500Hz": 0.0,
@@ -160,17 +289,19 @@
       "intermediate_stage_peak_gain_db": 0.0,
       "max_quantization_error_db_20hz_20khz": 0.002411,
       "response_db": {
-        "20Hz": -48.163,
-        "40Hz": -24.0999,
-        "60Hz": -10.4114,
-        "80Hz": -3.0138,
-        "100Hz": -0.6792,
-        "200Hz": -0.0263,
-        "500Hz": -0.1681,
-        "1000Hz": -1.0545,
+        "10Hz": -72.23802,
+        "20Hz": -48.16298,
+        "25Hz": -40.41148,
+        "40Hz": -24.09987,
+        "60Hz": -10.41139,
+        "80Hz": -3.01382,
+        "100Hz": -0.67921,
+        "200Hz": -0.02627,
+        "500Hz": -0.16811,
+        "1000Hz": -1.05447,
         "1500Hz": -2.5,
-        "5000Hz": -0.1232,
-        "10000Hz": -0.0218,
+        "5000Hz": -0.12324,
+        "10000Hz": -0.02183,
         "20000Hz": -0.0009
       },
       "crc32": "0x3d8e9b8c",
@@ -326,7 +457,9 @@
       "intermediate_stage_peak_gain_db": 0.0,
       "max_quantization_error_db_20hz_20khz": 0.0,
       "response_db": {
+        "10Hz": 0.0,
         "20Hz": 0.0,
+        "25Hz": 0.0,
         "40Hz": 0.0,
         "60Hz": 0.0,
         "80Hz": 0.0,

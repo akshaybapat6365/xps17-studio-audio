@@ -45,6 +45,9 @@
     .float 0.0625
 .LC_abs_mask:
     .long 0x7fffffff
+    .p2align 3
+.LC_two_f64:
+    .double 2.0
 
     .text
 
@@ -524,5 +527,385 @@ xps17_avx2_svf_bank8_f32:
     ret
     .cfi_endproc
     .size xps17_avx2_svf_bank8_f32, .-xps17_avx2_svf_bank8_f32
+
+
+/* ============================================================================
+ * 6. double xps17_avx2_fir_dot_f64(const double *a, const double *b, size_t n)
+ *    Args: rdi = a, rsi = b, rdx = n. Return: xmm0 (double).
+ *    4x unrolled (16 doubles/iter) with 4 independent YMM __m256d FMA
+ *    accumulators + 4-wide & scalar tails.
+ * ============================================================================ */
+    .globl xps17_avx2_fir_dot_f64
+    .type  xps17_avx2_fir_dot_f64, @function
+    .p2align 4
+xps17_avx2_fir_dot_f64:
+    .cfi_startproc
+    endbr64
+    vxorpd       xmm0, xmm0, xmm0
+    test         rdx, rdx
+    jz           .Lfir64_done
+
+    cmp          rdx, 16
+    jb           .Lfir64_tail4_check
+
+    vxorpd       xmm1, xmm1, xmm1
+    vxorpd       xmm2, xmm2, xmm2
+    vxorpd       xmm3, xmm3, xmm3
+
+    .p2align 4
+.Lfir64_loop16:
+    vmovupd      ymm4, ymmword ptr [rdi]
+    vmovupd      ymm5, ymmword ptr [rdi + 32]
+    vmovupd      ymm6, ymmword ptr [rdi + 64]
+    vmovupd      ymm7, ymmword ptr [rdi + 96]
+    vfmadd231pd  ymm0, ymm4, ymmword ptr [rsi]
+    vfmadd231pd  ymm1, ymm5, ymmword ptr [rsi + 32]
+    vfmadd231pd  ymm2, ymm6, ymmword ptr [rsi + 64]
+    vfmadd231pd  ymm3, ymm7, ymmword ptr [rsi + 96]
+    add          rdi, 128
+    add          rsi, 128
+    sub          rdx, 16
+    cmp          rdx, 16
+    jae          .Lfir64_loop16
+
+    vaddpd       ymm0, ymm0, ymm1
+    vaddpd       ymm2, ymm2, ymm3
+    vaddpd       ymm0, ymm0, ymm2
+
+.Lfir64_tail4_check:
+    cmp          rdx, 4
+    jb           .Lfir64_reduce
+
+    .p2align 4
+.Lfir64_loop4:
+    vmovupd      ymm4, ymmword ptr [rdi]
+    vfmadd231pd  ymm0, ymm4, ymmword ptr [rsi]
+    add          rdi, 32
+    add          rsi, 32
+    sub          rdx, 4
+    cmp          rdx, 4
+    jae          .Lfir64_loop4
+
+.Lfir64_reduce:
+    vextractf128 xmm1, ymm0, 1
+    vaddpd       xmm0, xmm0, xmm1
+    vunpckhpd    xmm1, xmm0, xmm0
+    vaddsd       xmm0, xmm0, xmm1
+
+    test         rdx, rdx
+    jz           .Lfir64_done
+
+    .p2align 4
+.Lfir64_tail1:
+    vmovsd       xmm1, qword ptr [rdi]
+    vfmadd231sd  xmm0, xmm1, qword ptr [rsi]
+    add          rdi, 8
+    add          rsi, 8
+    dec          rdx
+    jnz          .Lfir64_tail1
+
+.Lfir64_done:
+    vzeroupper
+    ret
+    .cfi_endproc
+    .size xps17_avx2_fir_dot_f64, .-xps17_avx2_fir_dot_f64
+
+
+/* ============================================================================
+ * 7. void xps17_avx2_cmul_acc_f64(double *acc_re, double *acc_im,
+ *                                 const double *x_re, const double *x_im,
+ *                                 const double *h_re, const double *h_im,
+ *                                 size_t n)
+ *    Args: rdi=acc_re, rsi=acc_im, rdx=x_re, rcx=x_im, r8=h_re, r9=h_im,
+ *          [rsp + 8] = n.
+ *    2x unrolled 8-wide __m256d complex multiply-accumulate + 4-wide & scalar tails.
+ * ============================================================================ */
+    .globl xps17_avx2_cmul_acc_f64
+    .type  xps17_avx2_cmul_acc_f64, @function
+    .p2align 4
+xps17_avx2_cmul_acc_f64:
+    .cfi_startproc
+    endbr64
+    mov          rax, qword ptr [rsp + 8]
+    test         rax, rax
+    jz           .Lcmul64_done
+
+    xor          r10d, r10d
+    cmp          rax, 8
+    jb           .Lcmul64_tail4_check
+
+    .p2align 4
+.Lcmul64_loop8:
+    vmovupd      ymm0,  ymmword ptr [rdi + r10]
+    vmovupd      ymm1,  ymmword ptr [rsi + r10]
+    vmovupd      ymm2,  ymmword ptr [rdx + r10]
+    vmovupd      ymm3,  ymmword ptr [rcx + r10]
+    vmovupd      ymm4,  ymmword ptr [r8  + r10]
+    vmovupd      ymm5,  ymmword ptr [r9  + r10]
+    vmovupd      ymm6,  ymmword ptr [rdi + r10 + 32]
+    vmovupd      ymm7,  ymmword ptr [rsi + r10 + 32]
+    vmovupd      ymm8,  ymmword ptr [rdx + r10 + 32]
+    vmovupd      ymm9,  ymmword ptr [rcx + r10 + 32]
+    vmovupd      ymm10, ymmword ptr [r8  + r10 + 32]
+    vmovupd      ymm11, ymmword ptr [r9  + r10 + 32]
+    vfmadd231pd  ymm0,  ymm2,  ymm4
+    vfmadd231pd  ymm6,  ymm8,  ymm10
+    vfmadd231pd  ymm1,  ymm2,  ymm5
+    vfmadd231pd  ymm7,  ymm8,  ymm11
+    vfnmadd231pd ymm0,  ymm3,  ymm5
+    vfnmadd231pd ymm6,  ymm9,  ymm11
+    vfmadd231pd  ymm1,  ymm3,  ymm4
+    vfmadd231pd  ymm7,  ymm9,  ymm10
+    vmovupd      ymmword ptr [rdi + r10],      ymm0
+    vmovupd      ymmword ptr [rsi + r10],      ymm1
+    vmovupd      ymmword ptr [rdi + r10 + 32], ymm6
+    vmovupd      ymmword ptr [rsi + r10 + 32], ymm7
+    add          r10, 64
+    sub          rax, 8
+    cmp          rax, 8
+    jae          .Lcmul64_loop8
+
+.Lcmul64_tail4_check:
+    cmp          rax, 4
+    jb           .Lcmul64_tail1_check
+
+    vmovupd      ymm0, ymmword ptr [rdi + r10]
+    vmovupd      ymm1, ymmword ptr [rsi + r10]
+    vmovupd      ymm2, ymmword ptr [rdx + r10]
+    vmovupd      ymm3, ymmword ptr [rcx + r10]
+    vmovupd      ymm4, ymmword ptr [r8  + r10]
+    vmovupd      ymm5, ymmword ptr [r9  + r10]
+    vfmadd231pd  ymm0, ymm2, ymm4
+    vfmadd231pd  ymm1, ymm2, ymm5
+    vfnmadd231pd ymm0, ymm3, ymm5
+    vfmadd231pd  ymm1, ymm3, ymm4
+    vmovupd      ymmword ptr [rdi + r10], ymm0
+    vmovupd      ymmword ptr [rsi + r10], ymm1
+    add          r10, 32
+    sub          rax, 4
+
+.Lcmul64_tail1_check:
+    test         rax, rax
+    jz           .Lcmul64_done
+
+    .p2align 4
+.Lcmul64_tail1:
+    vmovsd       xmm0, qword ptr [rdi + r10]
+    vmovsd       xmm1, qword ptr [rsi + r10]
+    vmovsd       xmm2, qword ptr [rdx + r10]
+    vmovsd       xmm3, qword ptr [rcx + r10]
+    vmovsd       xmm4, qword ptr [r8  + r10]
+    vmovsd       xmm5, qword ptr [r9  + r10]
+    vfmadd231sd  xmm0, xmm2, xmm4
+    vfmadd231sd  xmm1, xmm2, xmm5
+    vfnmadd231sd xmm0, xmm3, xmm5
+    vfmadd231sd  xmm1, xmm3, xmm4
+    vmovsd       qword ptr [rdi + r10], xmm0
+    vmovsd       qword ptr [rsi + r10], xmm1
+    add          r10, 8
+    dec          rax
+    jnz          .Lcmul64_tail1
+
+.Lcmul64_done:
+    vzeroupper
+    ret
+    .cfi_endproc
+    .size xps17_avx2_cmul_acc_f64, .-xps17_avx2_cmul_acc_f64
+
+
+/* ============================================================================
+ * 8. void xps17_avx2_svf_bank4_f64(const double *in4, double *lp4,
+ *                                  double *bp4, double *hp4,
+ *                                  const double *coeffs_a1_a2_a3_k,
+ *                                  double *state_ic1_ic2, size_t frames)
+ *    Args: rdi=in4, rsi=lp4, rdx=bp4, rcx=hp4, r8=coeffs (16 doubles),
+ *          r9=state (8 doubles), [rsp + 8] = frames.
+ *    4-channel parallel IEEE-754 f64 Cytomic ZDF State-Variable Filter bank.
+ * ============================================================================ */
+    .globl xps17_avx2_svf_bank4_f64
+    .type  xps17_avx2_svf_bank4_f64, @function
+    .p2align 4
+xps17_avx2_svf_bank4_f64:
+    .cfi_startproc
+    endbr64
+    mov          rax, qword ptr [rsp + 8]
+    test         rax, rax
+    jz           .Lsvf64_done
+
+    vmovupd      ymm0, ymmword ptr [r8]
+    vmovupd      ymm1, ymmword ptr [r8 + 32]
+    vmovupd      ymm2, ymmword ptr [r8 + 64]
+    vmovupd      ymm3, ymmword ptr [r8 + 96]
+    vmovupd      ymm4, ymmword ptr [r9]
+    vmovupd      ymm5, ymmword ptr [r9 + 32]
+    vbroadcastsd ymm6, qword ptr [rip + .LC_two_f64]
+
+    xor          r10d, r10d
+
+    .p2align 4
+.Lsvf64_loop:
+    vmovupd      ymm7,  ymmword ptr [rdi + r10]
+    vsubpd       ymm10, ymm7,  ymm5
+    vmulpd       ymm8,  ymm0,  ymm4
+    vmovapd      ymm9,  ymm5
+    vfmadd231pd  ymm9,  ymm1,  ymm4
+    vfmadd231pd  ymm8,  ymm1,  ymm10
+    vfmadd231pd  ymm9,  ymm2,  ymm10
+    vfmsub231pd  ymm4,  ymm6,  ymm8
+    vfmsub231pd  ymm5,  ymm6,  ymm9
+    vfnmadd231pd ymm7,  ymm3,  ymm8
+    vsubpd       ymm7,  ymm7,  ymm9
+
+    vmovupd      ymmword ptr [rsi + r10], ymm9
+    vmovupd      ymmword ptr [rdx + r10], ymm8
+    vmovupd      ymmword ptr [rcx + r10], ymm7
+
+    add          r10, 32
+    dec          rax
+    jnz          .Lsvf64_loop
+
+    vmovupd      ymmword ptr [r9],      ymm4
+    vmovupd      ymmword ptr [r9 + 32], ymm5
+
+.Lsvf64_done:
+    vzeroupper
+    ret
+    .cfi_endproc
+    .size xps17_avx2_svf_bank4_f64, .-xps17_avx2_svf_bank4_f64
+
+
+/* ============================================================================
+ * 9. void xps17_avx2_cvt_f32_to_f64(const float *src, double *dst, size_t n)
+ *    Args: rdi = src, rsi = dst, rdx = n.
+ * ============================================================================ */
+    .globl xps17_avx2_cvt_f32_to_f64
+    .type  xps17_avx2_cvt_f32_to_f64, @function
+    .p2align 4
+xps17_avx2_cvt_f32_to_f64:
+    .cfi_startproc
+    endbr64
+    test         rdx, rdx
+    jz           .Lcvt32_64_done
+
+    cmp          rdx, 16
+    jb           .Lcvt32_64_tail4_check
+
+    .p2align 4
+.Lcvt32_64_loop16:
+    vcvtps2pd    ymm0, xmmword ptr [rdi]
+    vcvtps2pd    ymm1, xmmword ptr [rdi + 16]
+    vcvtps2pd    ymm2, xmmword ptr [rdi + 32]
+    vcvtps2pd    ymm3, xmmword ptr [rdi + 48]
+    vmovupd      ymmword ptr [rsi],      ymm0
+    vmovupd      ymmword ptr [rsi + 32], ymm1
+    vmovupd      ymmword ptr [rsi + 64], ymm2
+    vmovupd      ymmword ptr [rsi + 96], ymm3
+    add          rdi, 64
+    add          rsi, 128
+    sub          rdx, 16
+    cmp          rdx, 16
+    jae          .Lcvt32_64_loop16
+
+.Lcvt32_64_tail4_check:
+    cmp          rdx, 4
+    jb           .Lcvt32_64_tail1_check
+
+    .p2align 4
+.Lcvt32_64_loop4:
+    vcvtps2pd    ymm0, xmmword ptr [rdi]
+    vmovupd      ymmword ptr [rsi], ymm0
+    add          rdi, 16
+    add          rsi, 32
+    sub          rdx, 4
+    cmp          rdx, 4
+    jae          .Lcvt32_64_loop4
+
+.Lcvt32_64_tail1_check:
+    test         rdx, rdx
+    jz           .Lcvt32_64_done
+
+    .p2align 4
+.Lcvt32_64_tail1:
+    vxorpd       xmm0, xmm0, xmm0
+    vcvtss2sd    xmm0, xmm0, dword ptr [rdi]
+    vmovsd       qword ptr [rsi], xmm0
+    add          rdi, 4
+    add          rsi, 8
+    dec          rdx
+    jnz          .Lcvt32_64_tail1
+
+.Lcvt32_64_done:
+    vzeroupper
+    ret
+    .cfi_endproc
+    .size xps17_avx2_cvt_f32_to_f64, .-xps17_avx2_cvt_f32_to_f64
+
+
+/* ============================================================================
+ * 10. void xps17_avx2_cvt_f64_to_f32(const double *src, float *dst, size_t n)
+ *     Args: rdi = src, rsi = dst, rdx = n.
+ *     Bit-clean IEEE round-to-nearest-even f64 -> f32 conversion (zero dither).
+ * ============================================================================ */
+    .globl xps17_avx2_cvt_f64_to_f32
+    .type  xps17_avx2_cvt_f64_to_f32, @function
+    .p2align 4
+xps17_avx2_cvt_f64_to_f32:
+    .cfi_startproc
+    endbr64
+    test         rdx, rdx
+    jz           .Lcvt64_32_done
+
+    cmp          rdx, 16
+    jb           .Lcvt64_32_tail4_check
+
+    .p2align 4
+.Lcvt64_32_loop16:
+    vcvtpd2ps    xmm0, ymmword ptr [rdi]
+    vcvtpd2ps    xmm1, ymmword ptr [rdi + 32]
+    vcvtpd2ps    xmm2, ymmword ptr [rdi + 64]
+    vcvtpd2ps    xmm3, ymmword ptr [rdi + 96]
+    vmovups      xmmword ptr [rsi],      xmm0
+    vmovups      xmmword ptr [rsi + 16], xmm1
+    vmovups      xmmword ptr [rsi + 32], xmm2
+    vmovups      xmmword ptr [rsi + 48], xmm3
+    add          rdi, 128
+    add          rsi, 64
+    sub          rdx, 16
+    cmp          rdx, 16
+    jae          .Lcvt64_32_loop16
+
+.Lcvt64_32_tail4_check:
+    cmp          rdx, 4
+    jb           .Lcvt64_32_tail1_check
+
+    .p2align 4
+.Lcvt64_32_loop4:
+    vcvtpd2ps    xmm0, ymmword ptr [rdi]
+    vmovups      xmmword ptr [rsi], xmm0
+    add          rdi, 32
+    add          rsi, 16
+    sub          rdx, 4
+    cmp          rdx, 4
+    jae          .Lcvt64_32_loop4
+
+.Lcvt64_32_tail1_check:
+    test         rdx, rdx
+    jz           .Lcvt64_32_done
+
+    .p2align 4
+.Lcvt64_32_tail1:
+    vxorps       xmm0, xmm0, xmm0
+    vcvtsd2ss    xmm0, xmm0, qword ptr [rdi]
+    vmovss       dword ptr [rsi], xmm0
+    add          rdi, 8
+    add          rsi, 4
+    dec          rdx
+    jnz          .Lcvt64_32_tail1
+
+.Lcvt64_32_done:
+    vzeroupper
+    ret
+    .cfi_endproc
+    .size xps17_avx2_cvt_f64_to_f32, .-xps17_avx2_cvt_f64_to_f32
 
     .section .note.GNU-stack,"",@progbits

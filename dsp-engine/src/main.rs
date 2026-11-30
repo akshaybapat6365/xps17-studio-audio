@@ -362,7 +362,7 @@ fn cmd_bench() -> Result<(), String> {
     let lat_samp = engine.total_latency_samples();
     let lat_ms = (lat_samp as f64) * 1000.0 / SR;
 
-    println!("=== Full 7-Stage StudioDspEngine RT Benchmark (Spatial Mode, 4096-tap FIR + XTC) ===");
+    println!("=== Full 7-Stage StudioDspEngine RT Benchmark (Studio Ultra v2.0 f64, 32768-tap FIR + 5-Band LinPh + 8x ADAA2) ===");
     println!(
         "Blocks processed        : {} x {} stereo frames ({:.2} s audio @ 48 kHz)",
         MEASURED_BLOCKS,
@@ -398,7 +398,7 @@ fn cmd_bench() -> Result<(), String> {
     }
     let st_us: [f64; 7] = std::array::from_fn(|s| (stage_ns_sum[s] as f64) / (PROF_BLOCKS as f64) / 1000.0);
     println!(
-        "Stage breakdown (us)    : bass={:.2} | loud={:.2} | conv={:.2} | dyn={:.2} | spat={:.2} | exc={:.2} | lim={:.2}",
+        "Stage breakdown (us)    : loud={:.2} | conv={:.2} | bass={:.2} | dyn={:.2} | spat={:.2} | exc={:.2} | lim={:.2}",
         st_us[0], st_us[1], st_us[2], st_us[3], st_us[4], st_us[5], st_us[6]
     );
 
@@ -717,7 +717,9 @@ fn cmd_verify() -> Result<(), String> {
         }
 
         // ------------------------------------------------------------------
-        // Check 4: Klippel Excursion HPF Glide under 0 dBFS 50 Hz Burst
+        // Check 4: Klippel Excursion HPF Glide under 0 dBFS Sub+Punch Bass Burst
+        // (50 Hz + 125 Hz composite so even modes with -13.9 dB 50 Hz FIR rolloff
+        //  genuinely exercise the 390 Hz RK4 woofer displacement limit!)
         // ------------------------------------------------------------------
         engine.reset();
         let mut exc_params = ControlParams::for_mode(mode);
@@ -725,11 +727,11 @@ fn cmd_verify() -> Result<(), String> {
         exc_params.excursion_guard = 1.0;
         exc_params.physical_bass_hz = 82.0;
 
-        // Phase A: quiet -36 dBFS 50 Hz baseline
+        // Phase A: quiet -36 dBFS bass baseline
         for blk in 0..80 {
             for i in 0..BLOCK {
                 let t = ((blk * BLOCK + i) as f32) / (SR as f32);
-                let s = 0.015 * (TAU * 50.0 * t).sin();
+                let s = 0.008 * (TAU * 50.0 * t).sin() + 0.010 * (TAU * 125.0 * t).sin();
                 l[i] = s;
                 r[i] = s;
             }
@@ -737,13 +739,13 @@ fn cmd_verify() -> Result<(), String> {
         }
         let rest_cutoff = engine.excursion_cutoff_hz();
 
-        // Phase B: loud 0 dBFS 50 Hz woofer stress burst
+        // Phase B: loud 0 dBFS 50 Hz + 125 Hz woofer stress burst
         let mut peak_cutoff = rest_cutoff;
         let mut peak_ratio = 0.0f64;
         for blk in 0..160 {
             for i in 0..BLOCK {
                 let t = ((blk * BLOCK + i) as f32) / (SR as f32);
-                let s = 0.99 * (TAU * 50.0 * t).sin();
+                let s = 0.45 * (TAU * 50.0 * t).sin() + 0.54 * (TAU * 125.0 * t).sin();
                 l[i] = s;
                 r[i] = s;
             }
@@ -763,10 +765,78 @@ fn cmd_verify() -> Result<(), String> {
         );
         if !glide_ok {
             failures.push(format!(
-                "{}: excursion HPF failed to glide upward under 0 dBFS 50 Hz burst (rest={:.1} Hz, peak={:.1} Hz)",
+                "{}: excursion HPF failed to glide upward under 0 dBFS bass burst (rest={:.1} Hz, peak={:.1} Hz)",
                 mode.as_str(),
                 rest_cutoff,
                 peak_cutoff
+            ));
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Check 5: Mandatory Hard-Left Panning Zero-Inversion Verification
+    // (200 Hz .. 20 kHz, specifically 415.35 Hz, FIR=impulse & XTC=0)
+    // ----------------------------------------------------------------------
+    {
+        let dirac = [1.0f32];
+        let mut iso_eng = StudioDspEngine::new_with_fir(SR, Some(&dirac), Some(&dirac));
+        let iso_p = ControlParams {
+            mode: StudioMode::Reference,
+            volume_db: -12.0,
+            bass_depth: 0.0,
+            physical_bass_hz: 82.0,
+            warmth_body: 0.0,
+            stage_depth: 0.0,
+            spatial_xtc: 0.0,
+            drive_db: 0.0,
+            ceiling_dbfs: -0.8,
+            excursion_guard: 1.0,
+        };
+        let mut worst_l_err_db = 0.0f64;
+        let mut worst_r_xtalk_db = -200.0f64;
+        let amp = 0.10f64;
+        for &freq in &[200.0_f64, 350.0, 415.35, 500.0, 1000.0, 5000.0, 18_000.0, 20_000.0] {
+            iso_eng.reset();
+            let settle = 12_288usize;
+            let meas = 8_192usize;
+            let n_tot = settle + meas;
+            let mut bl = vec![0.0f32; n_tot];
+            let mut br = vec![0.0f32; n_tot];
+            for i in 0..n_tot {
+                bl[i] = (amp * (2.0 * std::f64::consts::PI * freq * (i as f64) / SR).sin()) as f32;
+            }
+            for off in (0..n_tot).step_by(BLOCK) {
+                iso_eng.process_block(&mut bl[off..off + BLOCK], &mut br[off..off + BLOCK], &iso_p);
+            }
+            let (mut re_l, mut im_l, mut re_r, mut im_r) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for k in 0..meas {
+                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * (k as f64) / (meas as f64)).cos();
+                let ang = 2.0 * std::f64::consts::PI * freq * ((settle + k) as f64) / SR;
+                let lv = bl[settle + k] as f64;
+                let rv = br[settle + k] as f64;
+                re_l += lv * w * ang.cos();
+                im_l -= lv * w * ang.sin();
+                re_r += rv * w * ang.cos();
+                im_r -= rv * w * ang.sin();
+            }
+            let l_mag = 4.0 * re_l.hypot(im_l) / (meas as f64);
+            let r_mag = 4.0 * re_r.hypot(im_r) / (meas as f64);
+            let l_err_db = (20.0 * (l_mag / amp).max(1e-12).log10()).abs();
+            let r_db = 20.0 * (r_mag / amp).max(1e-12).log10();
+            worst_l_err_db = worst_l_err_db.max(l_err_db);
+            worst_r_xtalk_db = worst_r_xtalk_db.max(r_db);
+        }
+        let iso_ok = worst_l_err_db <= 0.02 && worst_r_xtalk_db < -60.0;
+        println!(
+            "\n[Stereo Panning Integrity (200 Hz..20 kHz incl. 415.35 Hz, FIR=Dirac, XTC=0)]\n  5. Hard-Left Isolation         : max |L err|={:.4} dB (<=0.02), max R={:.2} dB (<-60) -> {}",
+            worst_l_err_db,
+            worst_r_xtalk_db,
+            if iso_ok { "PASS" } else { "FAIL" }
+        );
+        if !iso_ok {
+            failures.push(format!(
+                "hard-left isolation failed: max_l_err={:.4} dB, max_r={:.2} dB",
+                worst_l_err_db, worst_r_xtalk_db
             ));
         }
     }

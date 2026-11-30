@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Final, Protocol
 
 from omarchy_audio.model import (
+    InvalidVolumeError,
     PropertyChange,
     STUDIO_HIGH_PASS_PARAM,
     Zone,
@@ -245,6 +246,30 @@ class RuntimeStatus:
     live_cutoff_hz: float
     socket_ready: bool
     speaker_active: bool
+
+
+@dataclass(slots=True)
+class FastEngineState:
+    profile: str
+    node_name: str
+    node_id: int
+    speaker_sink: str
+    speaker_index: int
+    engine_index: int
+    controls: dict[tuple[str, str], float | None]
+
+
+_LAST_ROUTE_INDICES: tuple[str, int, str, int] | None = None
+_FAST_ENGINE_STATE: FastEngineState | None = None
+
+
+def fast_engine_state() -> FastEngineState | None:
+    return _FAST_ENGINE_STATE
+
+
+def clear_fast_engine_state() -> None:
+    global _FAST_ENGINE_STATE
+    _FAST_ENGINE_STATE = None
 
 
 class ServerClient(Protocol):
@@ -780,6 +805,7 @@ def _speaker_chain(inventory: tuple[dict[str, object], ...], active_sink: str) -
           if _sink_properties(item).get("alsa.card_name") == INTERNAL_AUDIO_CARD
           and _sink_name(item).endswith(FALLBACK_SINK_SUFFIX)),
         *ALL_ENGINE_NODES,
+        *LEGACY_SPATIAL_NODES,
     }
     if active_sink in names | {EASY_EFFECTS_SINK}:
         names.add(EASY_EFFECTS_SINK)
@@ -859,6 +885,7 @@ def hold_engine_route(dry_run: bool) -> str:
     and its restart: WirePlumber keeps the engine as the configured default and returns
     the default and every stream to it as soon as the node is back.
     """
+    global _LAST_ROUTE_INDICES
     inventory = sink_inventory()
     by_name = {_sink_name(item): item for item in inventory}
     speakers = _speaker_sinks(inventory)
@@ -866,8 +893,13 @@ def hold_engine_route(dry_run: bool) -> str:
     node_name = resolve_active_engine_node(active_sink, saved_profile())
     engine = by_name.get(node_name)
     if EASY_EFFECTS_SINK in by_name or engine is None or len(speakers) != 1:
+        _LAST_ROUTE_INDICES = None
         return active_sink
     speaker_sink = speakers[0]
+    speaker_idx = by_name[speaker_sink].get("index")
+    engine_idx = engine.get("index")
+    if not dry_run and isinstance(speaker_idx, int) and isinstance(engine_idx, int):
+        _LAST_ROUTE_INDICES = (speaker_sink, speaker_idx, node_name, engine_idx)
     if active_sink == speaker_sink and not dry_run:
         _take_default(node_name, inventory)
         active_sink = default_sink()
@@ -931,6 +963,7 @@ def hand_back_to_easy_effects(profile: str) -> int:
     if profile not in SPEAKER_PROFILE_PRESETS and profile != OFF_PROFILE:
         raise AudioRuntimeError(detail=f"not an EasyEffects speaker profile: {profile!r}")
     with audio_lock():
+        clear_fast_engine_state()
         inventory = sink_inventory()
         engine_sinks = {
             item.get("index"): item
@@ -995,6 +1028,7 @@ def apply_engine_profile(current: Zone | None, dry_run: bool) -> ApplyResult:
       loudness and Klippel excursion scaling track every step while keeping mastering
       loudness drive (`studio:Drive (dB)`) untouched.
     """
+    global _FAST_ENGINE_STATE
     profile = saved_profile() or ""
     # Routing first: the engine always holds safe defaults (after a restart, Warm · Deep's
     # cautious 100 % ceiling or Studio's -12.0 dB volume), so taking the default never waits
@@ -1011,10 +1045,19 @@ def apply_engine_profile(current: Zone | None, dry_run: bool) -> ApplyResult:
     )
     if speaker_sink is None or node is None:
         # Speaker missing (UCM fallback) or engine not up yet: nothing to tune.
+        if not dry_run:
+            _FAST_ENGINE_STATE = None
         return ApplyResult(volume=0, zone=zone_for_volume(0, current), default_sink=active_sink,
                            preset=preset_label, cutoff_hz=selected_cutoff(), changes=(),
                            ready=False, speaker_active=False)
-    volume = physical_volume()
+    try:
+        volume = physical_volume()
+    except (AudioRuntimeError, InvalidVolumeError):
+        if not dry_run:
+            _FAST_ENGINE_STATE = None
+        return ApplyResult(volume=0, zone=zone_for_volume(0, current), default_sink=active_sink,
+                           preset=preset_label, cutoff_hz=selected_cutoff(), changes=(),
+                           ready=False, speaker_active=False)
     zone = zone_for_volume(volume, current)
     node_id, _, controls = node
     if is_studio:
@@ -1032,10 +1075,95 @@ def apply_engine_profile(current: Zone | None, dry_run: bool) -> ApplyResult:
         for change in law:
             value = live.get(f"{change.plugin}:{change.name}")
             if value is None or not math.isclose(value, float(change.value), rel_tol=1e-5, abs_tol=1e-6):
+                _FAST_ENGINE_STATE = None
                 raise AudioRuntimeError(detail=f"speaker engine rejected {change.plugin}:{change.name}: {value}")
+        if (
+            _LAST_ROUTE_INDICES is not None
+            and _LAST_ROUTE_INDICES[0] == speaker_sink
+            and _LAST_ROUTE_INDICES[2] == node_name
+            and active_sink == node_name
+        ):
+            _FAST_ENGINE_STATE = FastEngineState(
+                profile=profile,
+                node_name=node_name,
+                node_id=node_id,
+                speaker_sink=speaker_sink,
+                speaker_index=_LAST_ROUTE_INDICES[1],
+                engine_index=_LAST_ROUTE_INDICES[3],
+                controls={(c.plugin, c.name): float(c.value) for c in law},
+            )
+        else:
+            _FAST_ENGINE_STATE = None
     return ApplyResult(volume=volume, zone=zone, default_sink=active_sink, preset=preset_label,
                        cutoff_hz=selected_cutoff(), changes=(*lowering, *raising), ready=True,
                        speaker_active=active_sink in (speaker_sink, *ALL_ENGINE_NODES))
+
+
+def fast_apply_engine_volume(current_zone: Zone, current_volume: int) -> ApplyResult | None:
+    """<5 ms single-pass volume update for active filter-chain speaker profiles.
+
+    On a pure speaker-sink volume key step (`smooth-volume-glide`), reads the cached
+    physical speaker sink's volume directly (`1` pactl call) and pushes the updated
+    `studio:Volume (dB)` (or Warm · Deep law) straight to the cached PipeWire node ID
+    (`1` pw-cli call) — cutting 31 subprocesses (~350 ms) down to 2 calls (<5 ms).
+    Returns None whenever routing, gain ceiling (>100%), or profile state needs a full pass.
+    """
+    with audio_lock():
+        state = _FAST_ENGINE_STATE
+        if state is None:
+            return None
+        profile = saved_profile() or ""
+        if profile != state.profile or selected_engine() != FILTER_CHAIN_ENGINE:
+            clear_fast_engine_state()
+            return None
+        try:
+            response = run_text(("/usr/bin/pactl", "get-sink-volume", state.speaker_sink))
+            channels = parse_channel_volumes(response)
+            if not channels or max(channels) > 100:
+                # Unparseable or raised above 100%: fall back so cap_speaker_gain enforces ceiling.
+                return None
+            volume = channels[0]
+            zone = zone_for_volume(volume, current_zone)
+            is_studio = state.node_name in STUDIO_NODES
+            preset_label = (
+                f"studio:{STUDIO_NODE_TO_PROFILE[state.node_name]}"
+                if is_studio
+                else f"engine:{profile}"
+            )
+            if volume == current_volume:
+                return ApplyResult(
+                    volume=volume,
+                    zone=zone,
+                    default_sink=state.node_name,
+                    preset=preset_label,
+                    cutoff_hz=selected_cutoff(),
+                    changes=(),
+                    ready=True,
+                    speaker_active=True,
+                )
+            if is_studio:
+                law = studio_tracking_changes(volume)
+            else:
+                deep_bass = ENGINE_PROFILES.get(profile, ENGINE_PROFILES["warm-deep"])
+                law = engine_tracking_changes(volume, deep_bass)
+            lowering, raising = gain_safe_batches(law, state.controls)
+            apply_engine_changes(state.node_id, lowering, False)
+            apply_engine_changes(state.node_id, raising, False)
+            for change in law:
+                state.controls[(change.plugin, change.name)] = float(change.value)
+            return ApplyResult(
+                volume=volume,
+                zone=zone,
+                default_sink=state.node_name,
+                preset=preset_label,
+                cutoff_hz=selected_cutoff(),
+                changes=(*lowering, *raising),
+                ready=True,
+                speaker_active=True,
+            )
+        except (AudioRuntimeError, InvalidVolumeError):
+            clear_fast_engine_state()
+            return None
 
 
 def apply_profile(
@@ -1046,6 +1174,7 @@ def apply_profile(
     with audio_lock():
         if selected_engine() == FILTER_CHAIN_ENGINE:
             return apply_engine_profile(current, dry_run)
+        clear_fast_engine_state()
         client = server or LocalServer(socket_path())
         speaker_sink = physical_sink()
         volume = physical_volume()

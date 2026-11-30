@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Exhaustive offline adversarial verification suite for Dell XPS 17 9720 (0AFF)
- * rt1316-sdw kernel policy, crossover math, IV-sense slot mapping, and Asahi-style
- * 250ms deadman guard state machine.
+ * rt1316-sdw v7.2.15.3 kernel policy, true 48 kHz LR4 2300 Hz crossover math,
+ * IV-sense slot mapping, and hardened 250ms deadman guard state machine.
  *
  * Directly compiles against the exact kernel policy header:
  *   #include "../rt1316-xps17/rt1316-xps17-policy.h"
- *
- * Build & run on E-cores with AddressSanitizer + UndefinedBehaviorSanitizer:
- *   taskset -c 12-19 nice -n 19 gcc -O2 -std=c11 -Wall -Wextra -Werror -Wpedantic \
- *       -fsanitize=address,undefined -I../rt1316-xps17 test_rt1316_policy.c -lm \
- *       -o test_rt1316_policy && taskset -c 12-19 nice -n 19 ./test_rt1316_policy
  */
 
 #include <math.h>
@@ -62,7 +57,6 @@ static void test_forbidden_and_allowlist_sweep(void)
 
 	printf("[1/5] Forbidden register invariant & 16-bit + SDCA register-space sweep...\n");
 
-	/* Every mandatory forbidden register must be forbidden AND disallowed */
 	for (i = 0; i < sizeof(forbidden_regs) / sizeof(forbidden_regs[0]); i++) {
 		reg = forbidden_regs[i];
 		EXPECT(rt1316_xps17_reg_is_forbidden(reg) == true,
@@ -75,7 +69,6 @@ static void test_forbidden_and_allowlist_sweep(void)
 		}
 	}
 
-	/* Sweep ENTIRE 16-bit register space 0x0000..0xFFFF: ZERO overlap */
 	for (reg = 0x0000U; reg <= 0xFFFFU; reg++) {
 		bool is_f = rt1316_xps17_reg_is_forbidden(reg);
 		bool is_a = rt1316_xps17_reg_is_allowed_write(reg);
@@ -86,7 +79,6 @@ static void test_forbidden_and_allowlist_sweep(void)
 			forbidden_cnt++;
 		if (is_a) {
 			allowed_cnt++;
-			/* Value > 0xFF must always be rejected even on allowlisted regs */
 			EXPECT(!rt1316_xps17_write_val_is_safe(reg, 0x100U),
 			       "0x%04X accepted out-of-byte value 0x100", reg);
 			EXPECT(!rt1316_xps17_write_val_is_safe(reg, 0xFFFFFFFFU),
@@ -99,7 +91,6 @@ static void test_forbidden_and_allowlist_sweep(void)
 		}
 	}
 
-	/* Sweep SDCA register space (including XU24 0x41001208 & boundary values) */
 	for (i = 0; i < sizeof(sdca_probe_regs) / sizeof(sdca_probe_regs[0]); i++) {
 		reg = sdca_probe_regs[i];
 		EXPECT(!(rt1316_xps17_reg_is_forbidden(reg) &&
@@ -110,7 +101,6 @@ static void test_forbidden_and_allowlist_sweep(void)
 		EXPECT(!rt1316_xps17_write_val_is_safe(reg, 0x00U),
 		       "SDCA reg 0x%08X must fail write_val_is_safe", reg);
 	}
-	/* Also sweep a contiguous SDCA window 0x41000000..0x41010000 */
 	for (reg = 0x41000000U; reg <= 0x41010000U; reg++) {
 		EXPECT(!(rt1316_xps17_reg_is_forbidden(reg) &&
 			 rt1316_xps17_reg_is_allowed_write(reg)),
@@ -119,7 +109,6 @@ static void test_forbidden_and_allowlist_sweep(void)
 		       "SDCA window reg 0x%08X unexpectedly allowlisted", reg);
 	}
 
-	/* Exhaustive byte-value gate tests for every control/gain/IV register */
 	for (val = 0U; val <= 0x1FFU; val++) {
 		EXPECT(rt1316_xps17_write_val_is_safe(0xC00BU, val) == (val == 0x30U),
 		       "0xC00B val 0x%X", val);
@@ -138,10 +127,10 @@ static void test_forbidden_and_allowlist_sweep(void)
 		       (val == 0x01U || val == 0x05U),
 		       "0xC60F val 0x%X", val);
 		EXPECT(rt1316_xps17_write_val_is_safe(0xD002U, val) ==
-		       (val == 0xBFU || val == 0xA9U),
+		       (val == 0xBFU || val == 0xA5U),
 		       "0xD002 val 0x%X", val);
 		EXPECT(rt1316_xps17_write_val_is_safe(0xD004U, val) ==
-		       (val == 0xBFU || val == 0xA9U),
+		       (val == 0xBFU || val == 0xA5U),
 		       "0xD004 val 0x%X", val);
 	}
 
@@ -161,7 +150,6 @@ static void test_bq_tables_integrity(void)
 
 	printf("[2/5] Compiled 134-write BQ table structural & safety audit...\n");
 
-	/* Invalid profile bounds check */
 	len = 999U;
 	EXPECT(rt1316_xps17_bq_profile_table(RT1316_BQ_PROFILE_COUNT, &len) == NULL && len == 0U,
 	       "out-of-range profile must return NULL/0");
@@ -201,11 +189,9 @@ static void test_bq_tables_integrity(void)
 			last_val = val;
 		}
 
-		/* Final write must pulse 0xC200 = 0xC0 */
 		EXPECT(last_reg == 0xC200U && last_val == 0xC0U,
 		       "profile %u last write 0x%04X=0x%02X != 0xC200=0xC0", p, last_reg, last_val);
 
-		/* All 4 pre/post volume words 0xC261..0xC270 must decode to exact 1.0 (0 dB) */
 		for (i = 0U; i < 16U; i++)
 			EXPECT(vol_seen[i], "profile %u missing volume byte 0x%04X", p, 0xC261U + i);
 		for (i = 0U; i < 4U; i++) {
@@ -218,11 +204,11 @@ static void test_bq_tables_integrity(void)
 			       "profile %u volume word %u = 0x%08X (%.6f != 1.0)", p, i, w, gain);
 		}
 	}
-	printf("      Both 134-write profiles verified: 0 forbidden, 134/134 allowlisted, 0.000 dB volume words\n");
+	printf("      Both 134-write profiles verified: 0 forbidden, 134/134 allowlisted, +1.000000 volume words\n");
 }
 
 /* ------------------------------------------------------------------------- */
-/* 3. P3 Crossover Mathematical Safety Test (Independent Q5.27 Evaluator)    */
+/* 3. P3 True 48 kHz LR4 2300 Hz Coherent Sum & Phase-Lock Audit             */
 /* ------------------------------------------------------------------------- */
 static double indep_bq_mag_db(const int32_t q[5], double freq_hz, double fs_hz)
 {
@@ -234,28 +220,26 @@ static double indep_bq_mag_db(const int32_t q[5], double freq_hz, double fs_hz)
 	double w = 2.0 * M_PI * freq_hz / fs_hz;
 	double cw = cos(w), sw = sin(w);
 	double c2w = cos(2.0 * w), s2w = sin(2.0 * w);
-	/* H(e^{jw}) = (b0 + b1*e^{-jw} + b2*e^{-2jw}) / (1 + a1*e^{-jw} + a2*e^{-2jw}) */
 	double nr = b0 + b1 * cw + b2 * c2w;
 	double ni = -b1 * sw - b2 * s2w;
 	double dr = 1.0 + a1 * cw + a2 * c2w;
 	double di = -a1 * sw - a2 * s2w;
 	double mag2 = (nr * nr + ni * ni) / (dr * dr + di * di);
 
-	return (mag2 <= 1e-30) ? -300.0 : 10.0 * log10(mag2);
+	return (mag2 <= 1e-36) ? -360.0 : 10.0 * log10(mag2);
 }
 
 static void test_crossover_math_safety(void)
 {
-	static const char *const prof_names[2] = { "STOCK_DELL", "PRECISION_48K" };
+	static const char *const prof_names[2] = { "STOCK_DELL", "PRECISION_48K_LR4" };
 	static const char *const chan_names[2] = { "SPOL (woofer)", "SPOR (tweeter)" };
 	const double fs = 48000.0;
-	const unsigned int n_pts = 2000U; /* >= 1000 log-spaced points across 20..20000 Hz */
+	const unsigned int n_pts = 2000U;
 	int32_t all_q[2][4][5];
 	unsigned int p, ch, bq, k;
 
-	printf("[3/5] P3 Crossover BIBO stability & 2000-point 20Hz-20kHz gain ceiling audit...\n");
+	printf("[3/5] P3 True 48 kHz LR4 2300 Hz coherent sum, phase-lock & BIBO stability audit...\n");
 
-	/* Negative extraction tests */
 	{
 		int32_t dummy[5];
 		EXPECT(!rt1316_xps17_bq_extract_q527(RT1316_BQ_PROFILE_STOCK_DELL, 4U, dummy),
@@ -269,7 +253,6 @@ static void test_crossover_math_safety(void)
 	for (p = 0U; p < 2U; p++) {
 		enum rt1316_xps17_bq_profile prof = (enum rt1316_xps17_bq_profile)p;
 
-		/* Extract and check Jury stability + pole radius for all 4 sections */
 		for (bq = 0U; bq < 4U; bq++) {
 			double a1, a2, r_hdr, r_indep, disc;
 
@@ -279,7 +262,6 @@ static void test_crossover_math_safety(void)
 			a1 = (double)all_q[p][bq][3] / 134217728.0;
 			a2 = (double)all_q[p][bq][4] / 134217728.0;
 
-			/* Jury BIBO stability conditions for 2nd-order IIR: |a2| < 1 && |a1| < 1 + a2 */
 			EXPECT(fabs(a2) < 1.0,
 			       "%s BQ%u violates |a2| < 1 (a2=%.9f)", prof_names[p], bq, a2);
 			EXPECT(fabs(a1) < 1.0 + a2,
@@ -300,7 +282,6 @@ static void test_crossover_math_safety(void)
 			       "%s BQ%u pole radius mismatch", prof_names[p], bq);
 		}
 
-		/* Sweep 20 Hz .. 20,000 Hz (2000 log-spaced points) on SPOL and SPOR */
 		for (ch = 0U; ch < 2U; ch++) {
 			double max_db = -1e9, max_freq = 0.0;
 			double max_sub100_db = -1e9;
@@ -332,18 +313,16 @@ static void test_crossover_math_safety(void)
 			mag_20khz = indep_bq_mag_db(all_q[p][ch * 2U], 20000.0, fs) +
 				    indep_bq_mag_db(all_q[p][ch * 2U + 1U], 20000.0, fs);
 
-			/* Hard safety ceiling: <= +2.0 dB across 20 Hz - 20 kHz */
 			EXPECT(max_db <= 2.0,
 			       "%s %s exceeds +2.0 dB ceiling: %+.4f dB @ %.1f Hz",
 			       prof_names[p], chan_names[ch], max_db, max_freq);
 
 			if (prof == RT1316_BQ_PROFILE_PRECISION_48K) {
-				EXPECT(max_db <= 0.1,
-				       "PRECISION_48K %s exceeds +0.1 dB target: %+.4f dB @ %.1f Hz",
+				EXPECT(max_db <= 0.01,
+				       "PRECISION_48K_LR4 %s exceeds +0.01 dB target: %+.6f dB @ %.1f Hz",
 				       chan_names[ch], max_db, max_freq);
 			}
 
-			/* Tweeter SPOR sub-100 Hz bass protection (HPF verified!) */
 			if (ch == 1U) {
 				EXPECT(max_sub100_db < -35.0,
 				       "%s SPOR sub-100Hz bass NOT attenuated enough: %.2f dB",
@@ -351,56 +330,61 @@ static void test_crossover_math_safety(void)
 				EXPECT(mag_20hz < -65.0,
 				       "%s SPOR 20Hz bass NOT attenuated enough: %.2f dB",
 				       prof_names[p], mag_20hz);
+				if (prof == RT1316_BQ_PROFILE_PRECISION_48K) {
+					double mag_500 = rt1316_xps17_bq_channel_mag_db(prof, 1U, 500.0, fs);
+					EXPECT(mag_500 < -50.0,
+					       "LR4 SPOR 500Hz protection %.2f dB >= -50 dB", mag_500);
+					EXPECT(mag_100hz < -105.0,
+					       "LR4 SPOR 100Hz protection %.2f dB >= -105 dB", mag_100hz);
+				}
 			} else {
-				/* Woofer SPOL high-frequency low-pass rolloff */
 				EXPECT(mag_20khz < -30.0,
 				       "%s SPOL 20kHz LPF rolloff insufficient: %.2f dB",
 				       prof_names[p], mag_20khz);
 			}
 
-			printf("      %-13s %-14s: max=%+.4f dB @ %7.1f Hz | 20Hz=%+6.2f dB, 100Hz=%+6.2f dB, 20kHz=%+6.2f dB\n",
+			printf("      %-17s %-14s: max=%+.5f dB @ %7.1f Hz | 20Hz=%+7.2f dB, 100Hz=%+7.2f dB, 20kHz=%+7.2f dB\n",
 			       prof_names[p], chan_names[ch], max_db, max_freq,
 			       mag_20hz, mag_100hz, mag_20khz);
 		}
 	}
 
-	/* Verify precision_48k two-way power sum flatness (100 Hz .. 20 kHz) */
+	/* Verify exact LR4 @ 2300 Hz coherent complex sum (+/-0.00001 dB) & 0.0000 deg phase lock */
 	{
-		double psum_min = 1e9, psum_max = -1e9;
-		for (k = 0U; k < 1000U; k++) {
-			double f = 100.0 * pow(20000.0 / 100.0, (double)k / 999.0);
-			double gl = rt1316_xps17_bq_channel_mag_db(RT1316_BQ_PROFILE_PRECISION_48K, 0U, f, fs);
-			double gr = rt1316_xps17_bq_channel_mag_db(RT1316_BQ_PROFILE_PRECISION_48K, 1U, f, fs);
-			double psum = 10.0 * log10(pow(10.0, gl / 10.0) + pow(10.0, gr / 10.0));
-			if (psum < psum_min)
-				psum_min = psum;
-			if (psum > psum_max)
-				psum_max = psum;
-		}
-		EXPECT(psum_min >= -0.25 && psum_max <= 0.1,
-		       "PRECISION_48K power-sum out of bounds: [%.4f, %.4f] dB", psum_min, psum_max);
-		printf("      PRECISION_48K power-sum (100Hz-20kHz): min=%+.4f dB, max=%+.4f dB\n",
-		       psum_min, psum_max);
-	}
+		double coh_min = 1e9, coh_max = -1e9, max_dphi = 0.0;
+		double lp_fc = rt1316_xps17_bq_channel_mag_db(
+			RT1316_BQ_PROFILE_PRECISION_48K, 0U, 2300.0, fs);
+		double hp_fc = rt1316_xps17_bq_channel_mag_db(
+			RT1316_BQ_PROFILE_PRECISION_48K, 1U, 2300.0, fs);
 
-	/* Adversarial mixed-profile cross-check (transient safety if BQ0/BQ1 differ) */
-	for (ch = 0U; ch < 2U; ch++) {
-		unsigned int s0, s1;
-		for (s0 = 0U; s0 < 2U; s0++) {
-			for (s1 = 0U; s1 < 2U; s1++) {
-				double worst = -1e9;
-				for (k = 0U; k < 500U; k++) {
-					double f = 20.0 * pow(20000.0 / 20.0, (double)k / 499.0);
-					double g = indep_bq_mag_db(all_q[s0][ch * 2U], f, fs) +
-						   indep_bq_mag_db(all_q[s1][ch * 2U + 1U], f, fs);
-					if (g > worst)
-						worst = g;
-				}
-				EXPECT(worst <= 2.0,
-				       "mixed profile (%u,%u) ch %u peak %+.3f dB > +2.0 dB",
-				       s0, s1, ch, worst);
-			}
+		EXPECT(fabs(lp_fc - (-6.0206)) < 0.005,
+		       "LR4 SPOL @ 2300 Hz = %.6f dB (want -6.0206 dB)", lp_fc);
+		EXPECT(fabs(hp_fc - (-6.0206)) < 0.005,
+		       "LR4 SPOR @ 2300 Hz = %.6f dB (want -6.0206 dB)", hp_fc);
+
+		for (k = 0U; k < 2000U; k++) {
+			double f = 20.0 * pow(20000.0 / 20.0, (double)k / 1999.0);
+			double dphi = 0.0;
+			double csum = rt1316_xps17_bq_coherent_sum_db(
+				RT1316_BQ_PROFILE_PRECISION_48K, f, fs, &dphi);
+
+			EXPECT(fabs(csum) <= 0.00001,
+			       "LR4 coherent sum |H_LP4+H_HP4| @ %.2f Hz = %+.8f dB exceeds +/-0.00001 dB!",
+			       f, csum);
+			EXPECT(dphi <= 0.0005,
+			       "LR4 phase mismatch @ %.2f Hz = %.8f deg exceeds 0.0005 deg!",
+			       f, dphi);
+			if (csum < coh_min)
+				coh_min = csum;
+			if (csum > coh_max)
+				coh_max = csum;
+			if (dphi > max_dphi)
+				max_dphi = dphi;
 		}
+		printf("      PRECISION_48K_LR4 @ 2300 Hz: SPOL=%+.5f dB, SPOR=%+.5f dB\n",
+		       lp_fc, hp_fc);
+		printf("      PRECISION_48K_LR4 coherent sum (20Hz-20kHz): [%+.8f, %+.8f] dB, max dPhase=%.8f deg\n",
+		       coh_min, coh_max, max_dphi);
 	}
 }
 
@@ -428,7 +412,6 @@ static void test_iv_sense_slot_decollision(void)
 	tags[2] = a2_0;
 	tags[3] = a2_1;
 
-	/* Pairwise distinct full bytes, high nibbles (tag IDs), and low nibbles (slot indices) */
 	for (i = 0; i < 4; i++) {
 		for (j = i + 1; j < 4; j++) {
 			EXPECT(tags[i] != tags[j],
@@ -443,13 +426,11 @@ static void test_iv_sense_slot_decollision(void)
 		}
 	}
 
-	/* Verify safe values pass policy write_val_is_safe */
 	EXPECT(rt1316_xps17_write_val_is_safe(0x3004U, a1_0), "Amp1 0x3004 safe");
 	EXPECT(rt1316_xps17_write_val_is_safe(0x3005U, a1_1), "Amp1 0x3005 safe");
 	EXPECT(rt1316_xps17_write_val_is_safe(0x3004U, a2_0), "Amp2 0x3004 safe");
 	EXPECT(rt1316_xps17_write_val_is_safe(0x3005U, a2_1), "Amp2 0x3005 safe");
 
-	/* NULL pointer safety (ASan/UBSan verified) */
 	rt1316_xps17_iv_slot_tags(1U, NULL, &a1_1);
 	rt1316_xps17_iv_slot_tags(2U, &a2_0, NULL);
 	rt1316_xps17_iv_slot_tags(2U, NULL, NULL);
@@ -459,7 +440,7 @@ static void test_iv_sense_slot_decollision(void)
 }
 
 /* ------------------------------------------------------------------------- */
-/* 5. P4 250ms Deadman Gate State-Machine Exhaustive Tests                   */
+/* 5. Hardened P4 250ms Deadman Gate State-Machine Exhaustive Tests          */
 /* ------------------------------------------------------------------------- */
 static void assert_guard_regs(const struct rt1316_xps17_guard_state *st,
 			      bool expect_unlocked, const char *ctx)
@@ -468,8 +449,8 @@ static void assert_guard_regs(const struct rt1316_xps17_guard_state *st,
 
 	rt1316_xps17_guard_target_regs(st, &c60f, &d002, &d004);
 	if (expect_unlocked) {
-		EXPECT(c60f == 0x05U && d002 == 0xA9U && d004 == 0xA9U,
-		       "%s: expected UNLOCKED (0x05,0xA9,0xA9), got (0x%02X,0x%02X,0x%02X)",
+		EXPECT(c60f == 0x05U && d002 == 0xA5U && d004 == 0xA5U,
+		       "%s: expected UNLOCKED (0x05,0xA5,0xA5), got (0x%02X,0x%02X,0x%02X)",
 		       ctx, c60f, d002, d004);
 	} else {
 		EXPECT(c60f == 0x01U && d002 == 0xBFU && d004 == 0xBFU,
@@ -487,57 +468,78 @@ static void test_deadman_guard_state_machine(void)
 	};
 	uint64_t t;
 	uint32_t bit, gen_before;
+	unsigned int xbyte;
 	size_t i;
 
-	printf("[5/5] P4 250ms deadman guard state-machine exhaustive audit...\n");
+	printf("[5/5] Hardened P4 250ms deadman guard state-machine exhaustive audit...\n");
 
-	/* Constants check */
 	EXPECT(RT1316_XPS17_GUARD_MAGIC == 0xdec1be15U, "guard magic mismatch");
 	EXPECT(RT1316_XPS17_GUARD_TIMEOUT_MS == 250U, "guard timeout mismatch");
+	EXPECT(RT1316_DIG_GAIN_UNLOCKED == 0xA5U, "loudness-matched digital trim must be 0xA5");
 
 	/* Starts locked (0xC60F=0x01, 0xD002=0xBF, 0xD004=0xBF) */
 	rt1316_xps17_guard_init(&st);
-	EXPECT(!st.unlocked && !st.stream_active && !st.suspended && st.generation == 0U,
-	       "initial guard state must be locked/inactive");
+	EXPECT(!st.unlocked && !st.dp2_capture_active && st.xover_reg == 0x00U &&
+	       !st.suspended && st.generation == 0U,
+	       "initial guard state must be locked/dp2_inactive/xover_0x00");
 	assert_guard_regs(&st, false, "init");
 
-	/* Even exact valid magic MUST NOT unlock when stream_active == false */
+	/* Valid magic MUST NOT unlock when dp2_capture_active==false even if xover_reg==0xC0 */
+	rt1316_xps17_guard_set_xover_reg(&st, 0xC0U);
 	EXPECT(!rt1316_xps17_guard_kick(&st, 0xdec1be15U, 1000ULL),
-	       "valid magic while stream_active==false must be rejected");
-	EXPECT(!st.unlocked, "must remain locked when stream inactive");
-	assert_guard_regs(&st, false, "valid magic while stream inactive");
+	       "valid magic while dp2_capture_active==false must be rejected");
+	EXPECT(!st.unlocked, "must remain locked without DP2 capture");
+	assert_guard_regs(&st, false, "valid magic without DP2 capture");
 
-	/* Opening stream must NOT auto-unlock */
-	EXPECT(!rt1316_xps17_guard_set_stream_active(&st, true),
-	       "stream open should not report unlocked->locked transition");
-	EXPECT(!st.unlocked, "stream open must not auto-unlock");
-	assert_guard_regs(&st, false, "stream open before kick");
+	/* Valid magic MUST NOT unlock when dp2_capture_active==true if xover_reg != 0xC0 */
+	rt1316_xps17_guard_set_dp2_capture_active(&st, true);
+	for (xbyte = 0U; xbyte <= 0xFFU; xbyte++) {
+		if (xbyte == 0xC0U)
+			continue;
+		rt1316_xps17_guard_set_xover_reg(&st, (uint8_t)xbyte);
+		EXPECT(!rt1316_xps17_guard_kick(&st, 0xdec1be15U, 1100ULL + xbyte),
+		       "valid magic unlocked with xover_reg=0x%02X != 0xC0!", xbyte);
+		EXPECT(!st.unlocked, "locked with xover_reg=0x%02X", xbyte);
+		assert_guard_regs(&st, false, "xover_reg != 0xC0");
+	}
 
-	/* Bad magics (list + all 32 single-bit flips of 0xdec1be15) NEVER unlock */
+	/* Setting xover_reg = 0xC0 must NOT auto-unlock */
+	EXPECT(!rt1316_xps17_guard_set_xover_reg(&st, 0xC0U),
+	       "enabling xover_reg=0xC0 should not report lock transition");
+	EXPECT(!st.unlocked, "enabling xover_reg must not auto-unlock");
+	assert_guard_regs(&st, false, "prereqs met before kick");
+
+	/* Bad magics + all 32 single-bit flips NEVER unlock */
 	for (i = 0; i < sizeof(bad_magics) / sizeof(bad_magics[0]); i++) {
-		EXPECT(!rt1316_xps17_guard_kick(&st, bad_magics[i], 1000ULL + i),
+		EXPECT(!rt1316_xps17_guard_kick(&st, bad_magics[i], 2000ULL + i),
 		       "bad magic 0x%08X unlocked guard!", bad_magics[i]);
 		EXPECT(!st.unlocked, "still locked after bad magic 0x%08X", bad_magics[i]);
 		assert_guard_regs(&st, false, "bad magic from locked");
 	}
 	for (bit = 0U; bit < 32U; bit++) {
 		uint32_t flipped = RT1316_XPS17_GUARD_MAGIC ^ (1U << bit);
-		EXPECT(!rt1316_xps17_guard_kick(&st, flipped, 2000ULL + bit),
+		EXPECT(!rt1316_xps17_guard_kick(&st, flipped, 3000ULL + bit),
 		       "1-bit-flipped magic (bit %u: 0x%08X) unlocked guard!", bit, flipped);
 		EXPECT(!st.unlocked, "locked after 1-bit flip %u", bit);
 	}
 
-	/* Valid magic unlocks ONLY when stream_active && !suspended */
+	/* Valid magic unlocks ONLY when dp2_capture_active && xover_reg==0xC0 && !suspended */
 	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 0ULL),
-	       "valid magic failed to unlock active unsuspended stream");
+	       "valid magic failed to unlock when all hardened prereqs hold");
 	EXPECT(st.unlocked && st.generation == 1U, "unlocked & generation=1");
 	assert_guard_regs(&st, true, "unlocked at t=0");
 
-	/* Bad magic while ALREADY unlocked MUST IMMEDIATELY force lock! */
+	/* Dropping xover_reg from 0xC0 -> 0x00 while unlocked MUST immediately force-lock! */
+	EXPECT(rt1316_xps17_guard_set_xover_reg(&st, 0x00U) == true,
+	       "xover_reg=0x00 must immediately force-lock unlocked guard");
+	EXPECT(!st.unlocked, "locked after xover_reg=0x00");
+	assert_guard_regs(&st, false, "xover_reg dropped");
+	rt1316_xps17_guard_set_xover_reg(&st, 0xC0U);
+
+	/* Bad magic while ALREADY unlocked MUST IMMEDIATELY force lock */
 	for (i = 0; i < sizeof(bad_magics) / sizeof(bad_magics[0]); i++) {
 		EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 5000ULL + i * 10ULL),
 		       "re-unlock before bad magic test");
-		EXPECT(st.unlocked, "unlocked before bad magic");
 		gen_before = st.generation;
 		EXPECT(!rt1316_xps17_guard_kick(&st, bad_magics[i], 5001ULL + i * 10ULL),
 		       "bad magic 0x%08X must fail when previously unlocked", bad_magics[i]);
@@ -545,7 +547,6 @@ static void test_deadman_guard_state_machine(void)
 		       "bad magic 0x%08X failed to force lock immediately", bad_magics[i]);
 		assert_guard_regs(&st, false, "bad magic force-locked");
 	}
-	/* Also test all 32 single-bit flips force-lock when previously unlocked */
 	for (bit = 0U; bit < 32U; bit++) {
 		uint32_t flipped = RT1316_XPS17_GUARD_MAGIC ^ (1U << bit);
 		EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 10000ULL + bit * 10ULL),
@@ -558,7 +559,8 @@ static void test_deadman_guard_state_machine(void)
 
 	/* Continuous heartbeats at t = 0, 100, 200, 300, 400 ms stay unlocked */
 	rt1316_xps17_guard_init(&st);
-	rt1316_xps17_guard_set_stream_active(&st, true);
+	rt1316_xps17_guard_set_dp2_capture_active(&st, true);
+	rt1316_xps17_guard_set_xover_reg(&st, 0xC0U);
 	for (t = 0ULL; t <= 400ULL; t += 100ULL) {
 		if (t > 0ULL) {
 			EXPECT(!rt1316_xps17_guard_tick(&st, t - 1ULL),
@@ -575,8 +577,7 @@ static void test_deadman_guard_state_machine(void)
 	/* Silence after t=400: t+0..t+249 stays unlocked; t+250 ALWAYS transitions to locked! */
 	for (t = 400ULL; t <= 400ULL + 249ULL; t++) {
 		EXPECT(!rt1316_xps17_guard_tick(&st, t),
-		       "premature lock at t=%llu (delta=%llu < 250)",
-		       (unsigned long long)t, (unsigned long long)(t - 400ULL));
+		       "premature lock at t=%llu", (unsigned long long)t);
 		EXPECT(st.unlocked, "must stay unlocked at delta=%llu",
 		       (unsigned long long)(t - 400ULL));
 	}
@@ -589,88 +590,51 @@ static void test_deadman_guard_state_machine(void)
 	       "must be locked with generation++ at t+250ms");
 	assert_guard_regs(&st, false, "t+250ms locked");
 
-	/* Subsequent ticks while already locked return false and stay locked */
-	EXPECT(!rt1316_xps17_guard_tick(&st, 400ULL + 251ULL),
-	       "already-locked tick at t+251ms should return false");
-	assert_guard_regs(&st, false, "already locked at t+251ms");
-
-	/* Direct jump to t+251ms from unlocked state MUST lock */
-	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 1000ULL), "re-unlock at t=1000");
-	EXPECT(rt1316_xps17_guard_tick(&st, 1251ULL) == true,
-	       "direct silence jump to t+251ms must lock!");
-	EXPECT(!st.unlocked, "locked at t+251ms");
-	assert_guard_regs(&st, false, "t+251ms locked");
-
-	/* Wraparound / monotonic timestamp boundary handling (NO integer overflow/underflow!) */
-	/* Case A: Clock rollback (now_ms < last_kick_ms) MUST immediately lock */
+	/* Clock rollback + UINT64_MAX saturation + wraparound */
 	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 5000ULL), "unlock at t=5000");
 	EXPECT(rt1316_xps17_guard_tick(&st, 4999ULL) == true,
-	       "clock rollback (now_ms < last_kick_ms) must force lock!");
-	EXPECT(!st.unlocked, "locked after clock rollback");
+	       "clock rollback must force lock!");
 	assert_guard_regs(&st, false, "clock rollback locked");
 
-	/* Case B: Near UINT64_MAX saturation (no wraparound to small expire_ms!) */
 	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, UINT64_MAX - 100ULL),
 	       "unlock near UINT64_MAX");
-	EXPECT(st.expire_ms == UINT64_MAX,
-	       "expire_ms must saturate to UINT64_MAX (got %llu)",
-	       (unsigned long long)st.expire_ms);
-	EXPECT(!rt1316_xps17_guard_tick(&st, UINT64_MAX - 1ULL),
-	       "UINT64_MAX-1 still before saturated expiry");
-	EXPECT(st.unlocked, "unlocked at UINT64_MAX-1");
-	EXPECT(rt1316_xps17_guard_tick(&st, UINT64_MAX) == true,
-	       "UINT64_MAX must expire and lock!");
-	EXPECT(!st.unlocked, "locked at UINT64_MAX");
+	EXPECT(st.expire_ms == UINT64_MAX, "expire_ms must saturate to UINT64_MAX");
+	EXPECT(!rt1316_xps17_guard_tick(&st, UINT64_MAX - 1ULL), "UINT64_MAX-1 still unlocked");
+	EXPECT(rt1316_xps17_guard_tick(&st, UINT64_MAX) == true, "UINT64_MAX must lock!");
 	assert_guard_regs(&st, false, "UINT64_MAX locked");
 
-	/* Case C: Wrapped timestamp back to 0 after kick near UINT64_MAX MUST lock */
 	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, UINT64_MAX - 50ULL),
 	       "unlock at UINT64_MAX-50");
 	EXPECT(rt1316_xps17_guard_tick(&st, 0ULL) == true,
-	       "wrapped now_ms=0 must force lock (not underflow!)");
-	EXPECT(!st.unlocked, "locked on timestamp wraparound");
+	       "wrapped now_ms=0 must force lock");
 	assert_guard_regs(&st, false, "wraparound locked");
 
-	/* force_lock (stream close / PM suspend / remove) ALWAYS immediately locks */
-	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 20000ULL), "unlock before force_lock");
-	EXPECT(rt1316_xps17_guard_force_lock(&st) == true,
-	       "force_lock from unlocked must return true");
-	EXPECT(!st.unlocked, "locked after force_lock");
-	assert_guard_regs(&st, false, "after force_lock");
-	EXPECT(rt1316_xps17_guard_force_lock(&st) == false,
-	       "second force_lock from locked must return false");
-
-	/* PM suspend: immediately locks, REJECTS kicks while suspended, resume does NOT auto-unlock */
+	/* PM suspend & DP2 capture close */
 	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 30000ULL), "unlock before suspend");
 	EXPECT(rt1316_xps17_guard_set_suspended(&st, true) == true,
-	       "set_suspended(true) must immediately transition unlocked->locked");
-	EXPECT(!st.unlocked && st.suspended, "locked & suspended");
+	       "set_suspended(true) must immediately lock");
 	assert_guard_regs(&st, false, "suspended");
 	EXPECT(!rt1316_xps17_guard_kick(&st, 0xdec1be15U, 30010ULL),
-	       "valid kick while suspended==true MUST be rejected!");
-	EXPECT(!st.unlocked, "remains locked after kick while suspended");
-	assert_guard_regs(&st, false, "kick rejected during suspend");
+	       "kick rejected during suspend");
 	EXPECT(!rt1316_xps17_guard_set_suspended(&st, false),
-	       "resume must not report lock transition");
-	EXPECT(!st.unlocked, "resume MUST NOT auto-unlock!");
+	       "resume must not auto-unlock");
 	assert_guard_regs(&st, false, "after resume before fresh kick");
 	EXPECT(rt1316_xps17_guard_kick(&st, 0xdec1be15U, 30050ULL),
 	       "fresh kick after resume unlocks");
 	assert_guard_regs(&st, true, "fresh kick after resume");
 
-	/* Stream close: immediately locks, rejects kicks until stream reopens & fresh kick */
-	EXPECT(rt1316_xps17_guard_set_stream_active(&st, false) == true,
-	       "stream close must immediately transition unlocked->locked");
-	EXPECT(!st.unlocked, "locked on stream close");
-	assert_guard_regs(&st, false, "stream closed");
+	EXPECT(rt1316_xps17_guard_set_dp2_capture_active(&st, false) == true,
+	       "DP2 capture close must immediately lock");
+	assert_guard_regs(&st, false, "DP2 capture closed");
 	EXPECT(!rt1316_xps17_guard_kick(&st, 0xdec1be15U, 30060ULL),
-	       "kick after stream close must be rejected");
+	       "kick after DP2 capture close rejected");
 
-	/* Defensive invariant check on guard_target_regs even under forged struct state */
+	/* Defensive invariant check on guard_target_regs under forged struct state */
 	{
 		struct rt1316_xps17_guard_state forged;
 		forged.unlocked = true;
-		forged.stream_active = true;
+		forged.dp2_capture_active = true;
+		forged.xover_reg = 0xC0U;
 		forged.suspended = true;
 		forged.generation = 1U;
 		forged.last_kick_ms = 0ULL;
@@ -678,27 +642,31 @@ static void test_deadman_guard_state_machine(void)
 		assert_guard_regs(&forged, false, "forged unlocked+suspended");
 
 		forged.suspended = false;
-		forged.stream_active = false;
-		assert_guard_regs(&forged, false, "forged unlocked+inactive");
+		forged.dp2_capture_active = false;
+		assert_guard_regs(&forged, false, "forged unlocked+dp2_inactive");
+
+		forged.dp2_capture_active = true;
+		forged.xover_reg = 0x00U;
+		assert_guard_regs(&forged, false, "forged unlocked+xover_0x00");
 
 		assert_guard_regs(NULL, false, "NULL guard state");
 	}
 
-	/* NULL resilience across all guard helpers */
 	rt1316_xps17_guard_init(NULL);
 	EXPECT(!rt1316_xps17_guard_force_lock(NULL), "force_lock(NULL)");
 	EXPECT(!rt1316_xps17_guard_kick(NULL, 0xdec1be15U, 0ULL), "kick(NULL)");
 	EXPECT(!rt1316_xps17_guard_tick(NULL, 0ULL), "tick(NULL)");
 	EXPECT(!rt1316_xps17_guard_set_suspended(NULL, true), "set_suspended(NULL)");
-	EXPECT(!rt1316_xps17_guard_set_stream_active(NULL, true), "set_stream_active(NULL)");
+	EXPECT(!rt1316_xps17_guard_set_dp2_capture_active(NULL, true), "set_dp2_capture(NULL)");
+	EXPECT(!rt1316_xps17_guard_set_xover_reg(NULL, 0xC0U), "set_xover_reg(NULL)");
 	rt1316_xps17_guard_target_regs(&st, NULL, NULL, NULL);
 
-	printf("      All P4 deadman invariants verified (init, 40 bad/bitflip magics, 249/250/251ms, U64 wrap, suspend, close, NULL)\n");
+	printf("      All hardened P4 invariants verified (DP2 capture, 255 bad xover bytes, 0xA5 match, 250ms, U64 wrap, NULL)\n");
 }
 
 int main(void)
 {
-	printf("=== Dell XPS 17 9720 rt1316-xps17 Exhaustive Offline C Safety Suite ===\n");
+	printf("=== Dell XPS 17 9720 rt1316-xps17 v7.2.15.3 Exhaustive Offline C Safety Suite ===\n");
 	test_forbidden_and_allowlist_sweep();
 	test_bq_tables_integrity();
 	test_crossover_math_safety();

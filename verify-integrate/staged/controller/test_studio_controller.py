@@ -35,9 +35,9 @@ LIVE_SPEAKER_PROFILE = Path("/home/akshaybapat/.local/bin/speaker-profile")
 LIVE_MENU_JSONC = Path("/home/akshaybapat/.config/omarchy/extensions/omarchy-menu.jsonc")
 
 
-def _load_staged_omarchy_audio() -> tuple[types.ModuleType, types.ModuleType]:
-    """Load staged model.py and runtime.py inside an isolated synthetic `omarchy_audio`
-    package (borrowing only untouched read-only server.py from ~/.local/lib/omarchy_audio)."""
+def _load_staged_omarchy_audio() -> tuple[types.ModuleType, types.ModuleType, types.ModuleType]:
+    """Load staged model.py, runtime.py, and watcher.py inside an isolated synthetic
+    `omarchy_audio` package (borrowing only untouched read-only server.py)."""
     pkg = types.ModuleType("omarchy_audio")
     pkg.__path__ = [str(CONTROLLER_DIR), str(LIVE_OMARCHY_AUDIO)]
     sys.modules["omarchy_audio"] = pkg
@@ -57,20 +57,24 @@ def _load_staged_omarchy_audio() -> tuple[types.ModuleType, types.ModuleType]:
         load_sub("server", server_src)
     else:
         srv_mod = types.ModuleType("omarchy_audio.server")
+        class _StubServerUnavailable(OSError):
+            pass
         class _StubLocalServer:
             def __init__(self, path: Path) -> None:
                 self.path = path
             def request(self, command: str) -> str:
-                raise OSError("EasyEffects unavailable in offline CI")
+                raise _StubServerUnavailable("EasyEffects unavailable in offline CI")
         srv_mod.LocalServer = _StubLocalServer  # type: ignore[attr-defined]
+        srv_mod.ServerUnavailable = _StubServerUnavailable  # type: ignore[attr-defined]
         sys.modules["omarchy_audio.server"] = srv_mod
         setattr(pkg, "server", srv_mod)
     model_mod = load_sub("model", CONTROLLER_DIR / "model.py")
     runtime_mod = load_sub("runtime", CONTROLLER_DIR / "runtime.py")
-    return model_mod, runtime_mod
+    watcher_mod = load_sub("watcher", CONTROLLER_DIR / "watcher.py")
+    return model_mod, runtime_mod, watcher_mod
 
 
-model, runtime = _load_staged_omarchy_audio()
+model, runtime, watcher = _load_staged_omarchy_audio()
 
 
 PHYSICAL_SPEAKER = "alsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Speaker__sink"
@@ -572,6 +576,308 @@ class TestStudioSinkDiscoveryAndSwitching(unittest.TestCase):
             run_mock.assert_not_called()
 
 
+class TestWatcherFastVolumeAndCrashResilience(unittest.TestCase):
+    """Verify <5 ms 2-call volume glide, self-echo suppression, and SoundWire re-enum safety."""
+
+    def tearDown(self) -> None:
+        runtime.clear_fast_engine_state()
+
+    def test_watcher_survives_transient_soundwire_reenumeration(self) -> None:
+        import io as _io
+        import os as _os
+        import time as _time
+        from contextlib import redirect_stdout
+
+        r_fd, w_fd = _os.pipe()
+        _os.write(w_fd, b"Event 'change' on sink #1\n")
+        _os.close(w_fd)
+
+        class _PipeProc:
+            stdout = _os.fdopen(r_fd, "r")
+            def poll(self) -> int:
+                return 0
+
+        initial = runtime.ApplyResult(
+            volume=80,
+            zone=model.Zone.HIGH,
+            default_sink="omarchy_speaker_studio",
+            preset="studio:studio-deep",
+            cutoff_hz=90,
+            changes=(),
+            ready=True,
+            speaker_active=True,
+        )
+        runtime.clear_fast_engine_state()
+        out_buf = _io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(watcher, "selected_engine", return_value=runtime.FILTER_CHAIN_ENGINE),
+            mock.patch.object(watcher, "tracks_volume", return_value=True),
+            mock.patch.object(watcher, "engine_identity", return_value="omarchy_speaker_studio:301"),
+            mock.patch.object(watcher, "route_engine_now", return_value="omarchy_speaker_studio"),
+            mock.patch.object(watcher, "cap_speaker_gain", return_value=()),
+            mock.patch.object(
+                watcher,
+                "physical_volume",
+                side_effect=runtime.AudioRuntimeError(
+                    detail="expected one internal HiFi speaker sink, found 0"
+                ),
+            ),
+            redirect_stdout(out_buf),
+        ):
+            with self.assertRaisesRegex(runtime.AudioRuntimeError, "pactl subscription exited"):
+                watcher._run_event_loop(
+                    _PipeProc(),
+                    Path(tmp) / "EasyEffectsServer",
+                    None,  # type: ignore[arg-type]
+                    initial,
+                    _initial_gain_checked=True,
+                )
+            _PipeProc.stdout.close()
+
+        self.assertIn("speaker-dsp transient state: expected one internal HiFi speaker sink, found 0", out_buf.getvalue())
+
+    def test_fast_volume_glide_runs_two_calls_and_ignores_self_echo(self) -> None:
+        import os as _os
+        import time as _time
+
+        inv = _full_inventory()
+        live_vol = {"pct": 80}
+        dsp_state = {"studio:Volume (dB)": model.studio_volume_db(80)}
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run_text(cmd: tuple[str, ...]) -> str:
+            calls.append(cmd)
+            if cmd == ("/usr/bin/pactl", "--format=json", "list", "sinks"):
+                return json.dumps(list(inv))
+            if cmd == ("/usr/bin/pactl", "--format=json", "list", "sink-inputs"):
+                return "[]"
+            if cmd == ("/usr/bin/pactl", "get-default-sink"):
+                return "omarchy_speaker_studio"
+            if cmd == ("/usr/bin/pactl", "get-sink-volume", PHYSICAL_SPEAKER):
+                p = live_vol["pct"]
+                return f"Volume: front-left: 52429 /  {p}% / -5.81 dB, front-right: 52429 /  {p}% / -5.81 dB"
+            if cmd == ("/usr/bin/pw-dump", "omarchy_speaker_studio"):
+                return json.dumps([
+                    {
+                        "id": 126,
+                        "info": {
+                            "props": {"node.name": "omarchy_speaker_studio", "object.serial": "301"},
+                            "params": {"Props": [{"params": ["studio:Volume (dB)", dsp_state["studio:Volume (dB)"]]}]},
+                        },
+                    }
+                ])
+            if cmd[:4] == ("/usr/bin/pw-cli", "set-param", "126", "Props"):
+                val = float(cmd[4].split('"studio:Volume (dB)"')[1].split("]")[0].strip())
+                dsp_state["studio:Volume (dB)"] = val
+                return ""
+            raise AssertionError(f"Unexpected subprocess: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            _os.environ, {"XDG_STATE_HOME": tmp, "XDG_RUNTIME_DIR": tmp}
+        ):
+            prof_file = Path(tmp) / "omarchy" / "speaker-profile"
+            prof_file.parent.mkdir(parents=True)
+            prof_file.write_text("studio-deep")
+
+            with mock.patch.object(runtime, "run_text", side_effect=fake_run_text):
+                initial = runtime.apply_profile(None, False)
+                self.assertIsNotNone(runtime.fast_engine_state())
+
+                # Now simulate 4 rapid smooth-volume-glide steps + self-echoes!
+                calls.clear()
+                t0 = _time.perf_counter()
+                for target_pct in (70, 60, 50, 40):
+                    live_vol["pct"] = target_pct
+                    res = runtime.fast_apply_engine_volume(initial.zone, initial.volume)
+                    assert res is not None
+                    initial = res
+                elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+
+                # 4 steps * 2 calls/step = 8 subprocesses total (vs 4 * 31 = 124 before!)
+                self.assertEqual(len(calls), 8)
+                self.assertLess(elapsed_ms, 10.0)
+                self.assertAlmostEqual(dsp_state["studio:Volume (dB)"], model.studio_volume_db(40), places=3)
+
+                # Verify watcher loop suppresses self-echo on engine sink #3 in 0 calls!
+                calls.clear()
+                r_fd, w_fd = _os.pipe()
+                _os.write(w_fd, b"Event 'change' on sink #3\n")
+                _os.close(w_fd)
+
+                class _EchoProc:
+                    stdout = _os.fdopen(r_fd, "r")
+                    def poll(self) -> int:
+                        return 0
+
+                with self.assertRaisesRegex(runtime.AudioRuntimeError, "pactl subscription exited"):
+                    watcher._run_event_loop(
+                        _EchoProc(),
+                        Path(tmp) / "EasyEffectsServer",
+                        None,  # type: ignore[arg-type]
+                        initial,
+                        _initial_gain_checked=True,
+                    )
+                _EchoProc.stdout.close()
+                # Only engine_identity() once at _run_event_loop entry, ZERO calls on self-echo!
+                self.assertEqual(
+                    calls,
+                    [
+                        ("/usr/bin/pactl", "get-default-sink"),
+                        ("/usr/bin/pw-dump", "omarchy_speaker_studio"),
+                    ],
+                )
+
+    def test_fast_path_falls_back_above_100_percent_for_gain_ceiling(self) -> None:
+        runtime._FAST_ENGINE_STATE = runtime.FastEngineState(
+            profile="studio-deep",
+            node_name="omarchy_speaker_studio",
+            node_id=126,
+            speaker_sink=PHYSICAL_SPEAKER,
+            speaker_index=1,
+            engine_index=3,
+            controls={("studio", "Volume (dB)"): 0.0},
+        )
+        with (
+            mock.patch.object(runtime, "audio_lock"),
+            mock.patch.object(runtime, "saved_profile", return_value="studio-deep"),
+            mock.patch.object(
+                runtime,
+                "run_text",
+                return_value="Volume: front-left: 78643 / 120% / +4.75 dB, front-right: 78643 / 120% / +4.75 dB",
+            ),
+        ):
+            res = runtime.fast_apply_engine_volume(model.Zone.HIGH, 100)
+        self.assertIsNone(res)
+
+
+class TestSpeakerAmpOnAndStudioUltraConfigs(unittest.TestCase):
+    """Verify omarchy-speaker-amp-on LR4 safety gate and Studio Ultra PipeWire/WirePlumber drop-ins."""
+
+    def _run_amp_on_with_stubs(self, srcversion: str, profile_item1: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        import os as _os
+        amp_script = STAGED_ROOT / "bin" / "omarchy-speaker-amp-on"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            state_file = root / "amixer_state.json"
+            state_file.write_text(json.dumps({
+                "Speaker Switch": "on",
+                "rt1316-1 RX Channel Select": "1",
+                "rt1316-2 RX Channel Select": "5",
+                "rt1316-1 DAC Switch": "on,on",
+                "rt1316-2 DAC Switch": "on,on",
+                "rt1316-1 BQ Crossover Switch": "off",
+                "rt1316-2 BQ Crossover Switch": "off",
+                "rt1316-1 BQ Crossover Profile": "0",
+                "rt1316-2 BQ Crossover Profile": "0",
+            }))
+            log_file = root / "amixer.log"
+            srcver_file = root / "srcversion"
+            srcver_file.write_text(srcversion + "\n")
+
+            (bin_dir / "pactl").write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$*\" == \"list short cards\" ]]; then\n"
+                "  printf '1\\talsa_card.pci-0000_00_1f.3-platform-sof_sdw\\tmodule-alsa-card.c\\n'\n"
+                "elif [[ \"$*\" == \"list short sinks\" ]]; then\n"
+                "  printf '1\\talsa_output.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Speaker__sink\\tPipeWire\\ts24_32le\\tRUNNING\\n'\n"
+                "fi\n"
+            )
+            (bin_dir / "pactl").chmod(0o755)
+
+            (bin_dir / "amixer").write_text(
+                f"#!/usr/bin/env python3\n"
+                f"import json, sys\n"
+                f"from pathlib import Path\n"
+                f"state_p = Path({str(state_file)!r})\n"
+                f"log_p = Path({str(log_file)!r})\n"
+                f"state = json.loads(state_p.read_text())\n"
+                f"args = sys.argv[1:]\n"
+                f"op = args[2]\n"
+                f"name = args[3].split('=', 1)[1]\n"
+                f"if op == 'cget':\n"
+                f"    val = state[name]\n"
+                f"    if 'BQ Crossover Profile' in name:\n"
+                f"        print(\"  ; Item #0 'Stock Dell'\")\n"
+                f"        print(\"  ; Item #1 {profile_item1!r}\")\n"
+                f"    print(f'  : values={{val}}')\n"
+                f"elif op == 'cset':\n"
+                f"    new_val = args[4]\n"
+                f"    with log_p.open('a') as f:\n"
+                f"        f.write(f'{{name}}={{new_val}}\\n')\n"
+                f"    state[name] = new_val\n"
+                f"    state_p.write_text(json.dumps(state))\n"
+            )
+            (bin_dir / "amixer").chmod(0o755)
+
+            env = dict(
+                _os.environ,
+                PATH=f"{bin_dir}:/usr/bin:/bin",
+                OMARCHY_RT1316_SRCVERSION_PATH=str(srcver_file),
+            )
+            proc = subprocess.run(
+                ["/usr/bin/bash", str(amp_script)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            writes = log_file.read_text().splitlines() if log_file.exists() else []
+            return proc, writes
+
+    def test_amp_on_never_selects_broken_7_2_15_2_profile_1(self) -> None:
+        proc, writes = self._run_amp_on_with_stubs("6B1D5DCE07931F20A0763FD", "Precision 48kHz LR2/BW2")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("rt1316-1 BQ Crossover Switch=on", writes)
+        self.assertIn("rt1316-2 BQ Crossover Switch=on", writes)
+        self.assertFalse(any("BQ Crossover Profile" in w for w in writes), writes)
+
+    def test_amp_on_never_selects_profile_1_even_if_label_spoofed_on_7_2_15_2(self) -> None:
+        proc, writes = self._run_amp_on_with_stubs("6B1D5DCE07931F20A0763FD", "Precision 48kHz LR4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(any("BQ Crossover Profile" in w for w in writes), writes)
+
+    def test_amp_on_selects_lr4_when_7_2_15_3_loaded(self) -> None:
+        proc, writes = self._run_amp_on_with_stubs("721503ABCDEF0123456789A", "Precision 48kHz LR4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("rt1316-1 BQ Crossover Switch=on", writes)
+        self.assertIn("rt1316-2 BQ Crossover Switch=on", writes)
+        self.assertIn("rt1316-1 BQ Crossover Profile=1", writes)
+        self.assertIn("rt1316-2 BQ Crossover Profile=1", writes)
+
+    def test_staged_studio_ultra_pipewire_wireplumber_and_systemd_configs(self) -> None:
+        for rel in (
+            "pipewire/pipewire.conf.d/99-resample-quality.conf",
+            "pipewire/client.conf.d/99-resample-quality.conf",
+            "pipewire/pipewire-pulse.conf.d/99-resample-quality.conf",
+        ):
+            txt = (STAGED_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("stream.properties", txt, rel)
+            self.assertIn("resample.quality", txt, rel)
+            self.assertIn("14", txt, rel)
+
+        eng = (STAGED_ROOT / "portable/omarchy-speaker-engine.conf").read_text(encoding="utf-8")
+        for needle in ("mem.mlock-all", "resample.quality", "rt.prio", "88", "nice.level", "-11"):
+            self.assertIn(needle, eng)
+
+        wp = (STAGED_ROOT / "wireplumber/99-speaker-no-suspend.conf").read_text(encoding="utf-8")
+        for needle in (
+            "session.suspend-timeout-seconds = 0",
+            'audio.format                    = "S24_32LE"',
+            'dither.method                   = "triangular-hf"',
+            "resample.quality                = 14",
+            "api.alsa.headroom               = 256",
+            "HiFi__Headphones__sink",
+        ):
+            self.assertIn(needle, wp)
+
+        rt = (STAGED_ROOT / "systemd/99-studio-ultra-rt.conf").read_text(encoding="utf-8")
+        for needle in ("CPUAffinity=0-11", "MemorySwapMax=0", "LimitRTPRIO=95", "LimitMEMLOCK=infinity", "Nice=-11"):
+            self.assertIn(needle, rt)
+
+
 class TestStagedArtifactsIntegrity(unittest.TestCase):
     """Offline validation of staged PipeWire conf, unified diffs, bash syntax, and JSONC."""
 
@@ -618,22 +924,22 @@ class TestStagedArtifactsIntegrity(unittest.TestCase):
             "omarchy_speaker_studio": (
                 "Laptop Speakers · Studio Deep",
                 "xps17-studio-deep.wav",
-                {"Mode": 0.0, "Spatial XTC": 0.0, "Bass Depth": 1.0, "Physical Bass Hz": 82.0, "Warmth Body": 1.0, "Stage Depth": 0.85, "Drive (dB)": 7.0, "Ceiling (dBFS)": -1.0, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
+                {"Mode": 0.0, "Spatial XTC": 0.28, "Bass Depth": 1.0, "Physical Bass Hz": 82.0, "Warmth Body": 1.0, "Stage Depth": 0.85, "Drive (dB)": 7.0, "Ceiling (dBFS)": -0.8, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
             ),
             "omarchy_speaker_studio_spatial": (
                 "Laptop Speakers · Studio Spatial",
                 "xps17-studio-spatial.wav",
-                {"Mode": 1.0, "Spatial XTC": 0.75, "Bass Depth": 1.0, "Physical Bass Hz": 82.0, "Warmth Body": 1.0, "Stage Depth": 0.85, "Drive (dB)": 7.0, "Ceiling (dBFS)": -1.0, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
+                {"Mode": 1.0, "Spatial XTC": 0.78, "Bass Depth": 1.0, "Physical Bass Hz": 82.0, "Warmth Body": 1.0, "Stage Depth": 0.85, "Drive (dB)": 7.0, "Ceiling (dBFS)": -0.8, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
             ),
             "omarchy_speaker_studio_ref": (
                 "Laptop Speakers · Studio Reference",
                 "xps17-studio-reference.wav",
-                {"Mode": 2.0, "Spatial XTC": 0.0, "Bass Depth": 0.75, "Physical Bass Hz": 82.0, "Warmth Body": 0.65, "Stage Depth": 0.35, "Drive (dB)": 6.0, "Ceiling (dBFS)": -1.0, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
+                {"Mode": 2.0, "Spatial XTC": 0.0, "Bass Depth": 0.75, "Physical Bass Hz": 82.0, "Warmth Body": 0.65, "Stage Depth": 0.35, "Drive (dB)": 6.0, "Ceiling (dBFS)": -0.8, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
             ),
             "omarchy_speaker_studio_voice": (
                 "Laptop Speakers · Studio Voice",
                 "xps17-studio-voice.wav",
-                {"Mode": 3.0, "Spatial XTC": 0.0, "Bass Depth": 0.55, "Physical Bass Hz": 95.0, "Warmth Body": 0.70, "Stage Depth": 0.25, "Drive (dB)": 7.5, "Ceiling (dBFS)": -1.0, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
+                {"Mode": 3.0, "Spatial XTC": 0.0, "Bass Depth": 0.55, "Physical Bass Hz": 95.0, "Warmth Body": 0.70, "Stage Depth": 0.25, "Drive (dB)": 7.5, "Ceiling (dBFS)": -0.8, "Excursion Guard": 1.0, "Volume (dB)": -12.0},
             ),
         }
         self.assertEqual(set(studio_mods.keys()), set(expected_profiles.keys()))

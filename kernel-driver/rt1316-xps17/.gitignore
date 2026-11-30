@@ -1,0 +1,12 @@
+# Kbuild & DKMS build artifacts — keep rt1316-xps17 C/H/DKMS sources tracked
+*.o
+*.ko
+*.ko.zst
+*.mod
+*.mod.c
+.*.cmd
+..module-common.o.cmd
+Module.symvers
+modules.order
+.tmp_versions/
+source

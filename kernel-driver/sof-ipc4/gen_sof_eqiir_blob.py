@@ -472,9 +472,12 @@ def analyze_blob(
     quant_err_db = max(abs(a - b) for a, b in zip(float_db, quant_db))
     peak_gain_db = max(quant_db)
 
-    probe_freqs = [20.0, 40.0, 60.0, 80.0, 100.0, 200.0, 500.0, 1000.0, 1500.0, 5000.0, 10000.0, 20000.0]
+    probe_freqs = [
+        10.0, 20.0, 25.0, 40.0, 60.0, 80.0, 100.0,
+        200.0, 500.0, 1000.0, 1500.0, 5000.0, 10000.0, 20000.0,
+    ]
     probe_db = {
-        f"{int(f)}Hz": round(0.0 if bypass else cascade_mag_db(sof_sections, f, fs), 4)
+        f"{int(f)}Hz": round(0.0 if bypass else cascade_mag_db(sof_sections, f, fs), 5)
         for f in probe_freqs
     }
 
@@ -530,11 +533,17 @@ def analyze_blob(
 
 # ---- Canonical XPS 17 9720 Hardware-DSP EQIIR Blob Suite ---------------------
 def build_xps17_blobs(fs: float = SAMPLE_RATE_HZ) -> dict[str, tuple[bytes, dict]]:
-    """Build all three verified SOF IPC4 EQIIR blobs and their full metadata."""
+    """Build all four verified SOF IPC4 EQIIR blobs and their full metadata."""
     specs = [
         (
+            "eqiir_subsonic_20hz_dc_fence.bin",
+            "4th-order Butterworth 20 Hz subsonic DC/rumble fence (2 cascaded DF2T biquads, lowest-Q first) — -0.0001 dB at 80 Hz (prevents both 80 Hz double-cut and SOF IPC4 default 100 Hz HPF fallback)",
+            design_butterworth_hpf_biquads(20.0, order=4, fs=fs),
+            False,
+        ),
+        (
             "eqiir_subsonic_80hz_safety.bin",
-            "4th-order Butterworth 80 Hz subsonic safety HPF (2 cascaded DF2T biquads, lowest-Q first) — hardware woofer excursion floor",
+            "4th-order Butterworth 80 Hz subsonic safety HPF (2 cascaded DF2T biquads, lowest-Q first) — legacy standalone woofer floor",
             design_butterworth_hpf_biquads(80.0, order=4, fs=fs),
             False,
         ),

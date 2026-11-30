@@ -250,7 +250,10 @@ STOCK_KO=""
 for cand in \
 	"/lib/modules/$KVER/kernel/sound/soc/codecs/snd-soc-rt1316-sdw.ko.zst" \
 	"/lib/modules/$KVER/kernel/sound/soc/codecs/snd-soc-rt1316-sdw.ko.xz" \
-	"/lib/modules/$KVER/kernel/sound/soc/codecs/snd-soc-rt1316-sdw.ko"; do
+	"/lib/modules/$KVER/kernel/sound/soc/codecs/snd-soc-rt1316-sdw.ko" \
+	/var/lib/dkms/*/original_module/"$KVER"/*/snd-soc-rt1316-sdw.ko.zst \
+	/var/lib/dkms/*/original_module/"$KVER"/*/snd-soc-rt1316-sdw.ko.xz \
+	/var/lib/dkms/*/original_module/"$KVER"/*/snd-soc-rt1316-sdw.ko; do
 	[[ -f "$cand" ]] && { STOCK_KO="$cand"; break; }
 done
 

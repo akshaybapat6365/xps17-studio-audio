@@ -47,6 +47,32 @@ extern "C" {
         state_ic1_ic2: *mut f32,
         frames: usize,
     );
+
+    fn xps17_avx2_fir_dot_f64(a: *const f64, b: *const f64, n: usize) -> f64;
+
+    fn xps17_avx2_cmul_acc_f64(
+        acc_re: *mut f64,
+        acc_im: *mut f64,
+        x_re: *const f64,
+        x_im: *const f64,
+        h_re: *const f64,
+        h_im: *const f64,
+        n: usize,
+    );
+
+    fn xps17_avx2_svf_bank4_f64(
+        in4: *const f64,
+        lp4: *mut f64,
+        bp4: *mut f64,
+        hp4: *mut f64,
+        coeffs_a1_a2_a3_k: *const f64,
+        state_ic1_ic2: *mut f64,
+        frames: usize,
+    );
+
+    fn xps17_avx2_cvt_f32_to_f64(src: *const f32, dst: *mut f64, n: usize);
+
+    fn xps17_avx2_cvt_f64_to_f32(src: *const f64, dst: *mut f32, n: usize);
 }
 
 /// Returns `true` if the host CPU supports both x86_64 AVX2 and FMA3 instructions.
@@ -149,6 +175,244 @@ fn no_vectorize_f32(mut v: f32) -> f32 {
 #[inline(always)]
 fn no_vectorize_f32(v: f32) -> f32 {
     v
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn no_vectorize_f64(mut v: f64) -> f64 {
+    unsafe {
+        core::arch::asm!(
+            "/* {0} */",
+            inlateout(xmm_reg) v,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    v
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn no_vectorize_f64(v: f64) -> f64 {
+    v
+}
+
+// ============================================================================
+// 64-Bit Double-Precision (`f64` / `__m256d`) Studio Ultra Hot-Path Kernels
+// ============================================================================
+
+/// Computes the double-precision dot product `sum_i a[i] * b[i]` over `0..a.len().min(b.len())`
+/// using the 4x-unrolled (`16` doubles/iter) AVX2/FMA `__m256d` assembly kernel.
+#[inline]
+pub fn fir_dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { xps17_avx2_fir_dot_f64(a.as_ptr(), b.as_ptr(), n) };
+        }
+    }
+    fir_dot_scalar_f64(a, b)
+}
+
+/// Scalar reference implementation of the `f64` FIR dot product.
+#[inline(never)]
+pub fn fir_dot_scalar_f64(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut acc = 0.0f64;
+    for i in 0..n {
+        acc += no_vectorize_f64(a[i]) * b[i];
+    }
+    acc
+}
+
+/// Double-precision complex multiply-accumulate for partitioned `f64` FFT convolution.
+#[inline]
+pub fn cmul_acc_f64(
+    acc_re: &mut [f64],
+    acc_im: &mut [f64],
+    x_re: &[f64],
+    x_im: &[f64],
+    h_re: &[f64],
+    h_im: &[f64],
+) {
+    let n = acc_re
+        .len()
+        .min(acc_im.len())
+        .min(x_re.len())
+        .min(x_im.len())
+        .min(h_re.len())
+        .min(h_im.len());
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe {
+                xps17_avx2_cmul_acc_f64(
+                    acc_re.as_mut_ptr(),
+                    acc_im.as_mut_ptr(),
+                    x_re.as_ptr(),
+                    x_im.as_ptr(),
+                    h_re.as_ptr(),
+                    h_im.as_ptr(),
+                    n,
+                );
+            }
+            return;
+        }
+    }
+    cmul_acc_scalar_f64(acc_re, acc_im, x_re, x_im, h_re, h_im);
+}
+
+/// Scalar reference implementation of `f64` complex multiply-accumulate.
+#[inline(never)]
+pub fn cmul_acc_scalar_f64(
+    acc_re: &mut [f64],
+    acc_im: &mut [f64],
+    x_re: &[f64],
+    x_im: &[f64],
+    h_re: &[f64],
+    h_im: &[f64],
+) {
+    let n = acc_re
+        .len()
+        .min(acc_im.len())
+        .min(x_re.len())
+        .min(x_im.len())
+        .min(h_re.len())
+        .min(h_im.len());
+    for k in 0..n {
+        let xr = no_vectorize_f64(x_re[k]);
+        let xi = x_im[k];
+        let hr = h_re[k];
+        let hi = h_im[k];
+        acc_re[k] += xr * hr - xi * hi;
+        acc_im[k] += xr * hi + xi * hr;
+    }
+}
+
+/// Processes 4 parallel `f64` Cytomic Zero-Delay-Feedback State-Variable Filters (`__m256d`).
+#[inline]
+pub fn svf_bank4_f64(
+    in4: &[[f64; 4]],
+    lp4: &mut [[f64; 4]],
+    bp4: &mut [[f64; 4]],
+    hp4: &mut [[f64; 4]],
+    coeffs: &[[f64; 4]; 4],
+    state: &mut [[f64; 4]; 2],
+) {
+    let frames = in4
+        .len()
+        .min(lp4.len())
+        .min(bp4.len())
+        .min(hp4.len());
+    if frames == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe {
+                xps17_avx2_svf_bank4_f64(
+                    in4.as_ptr() as *const f64,
+                    lp4.as_mut_ptr() as *mut f64,
+                    bp4.as_mut_ptr() as *mut f64,
+                    hp4.as_mut_ptr() as *mut f64,
+                    coeffs.as_ptr() as *const f64,
+                    state.as_mut_ptr() as *mut f64,
+                    frames,
+                );
+            }
+            return;
+        }
+    }
+    svf_bank4_scalar_f64(in4, lp4, bp4, hp4, coeffs, state);
+}
+
+/// Scalar reference implementation of the 4-channel `f64` Cytomic ZDF SVF bank.
+#[inline(never)]
+pub fn svf_bank4_scalar_f64(
+    in4: &[[f64; 4]],
+    lp4: &mut [[f64; 4]],
+    bp4: &mut [[f64; 4]],
+    hp4: &mut [[f64; 4]],
+    coeffs: &[[f64; 4]; 4],
+    state: &mut [[f64; 4]; 2],
+) {
+    let frames = in4
+        .len()
+        .min(lp4.len())
+        .min(bp4.len())
+        .min(hp4.len());
+    for ch in 0..4 {
+        let a1 = coeffs[0][ch];
+        let a2 = coeffs[1][ch];
+        let a3 = coeffs[2][ch];
+        let k = coeffs[3][ch];
+        let mut ic1 = state[0][ch];
+        let mut ic2 = state[1][ch];
+        for t in 0..frames {
+            let v0 = no_vectorize_f64(in4[t][ch]);
+            let v3 = v0 - ic2;
+            let v1 = a1 * ic1 + a2 * v3;
+            let v2 = ic2 + a2 * ic1 + a3 * v3;
+            ic1 = 2.0 * v1 - ic1;
+            ic2 = 2.0 * v2 - ic2;
+            let hp = v0 - k * v1 - v2;
+            lp4[t][ch] = v2;
+            bp4[t][ch] = v1;
+            hp4[t][ch] = hp;
+        }
+        state[0][ch] = ic1;
+        state[1][ch] = ic2;
+    }
+}
+
+/// Converts `f32` LADSPA inputs to `f64` at Stage 0 entry via AVX2 `vcvtps2pd`.
+#[inline]
+pub fn cvt_f32_to_f64(src: &[f32], dst: &mut [f64]) {
+    let n = src.len().min(dst.len());
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe {
+                xps17_avx2_cvt_f32_to_f64(src.as_ptr(), dst.as_mut_ptr(), n);
+            }
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] = src[i] as f64;
+    }
+}
+
+/// Converts `f64` engine outputs cleanly to `f32` at LADSPA exit via AVX2 `vcvtpd2ps`
+/// (strictly zero internal dither per `#69` rule 3 because PipeWire `softVolumes` runs downstream).
+#[inline]
+pub fn cvt_f64_to_f32(src: &[f64], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe {
+                xps17_avx2_cvt_f64_to_f32(src.as_ptr(), dst.as_mut_ptr(), n);
+            }
+            return;
+        }
+    }
+    for i in 0..n {
+        dst[i] = src[i] as f32;
+    }
 }
 
 // ============================================================================
@@ -1139,6 +1403,76 @@ mod tests {
                 r.max_abs_err
             );
             assert!(r.avx2_ns > 0.0 && r.scalar_ns > 0.0 && r.speedup > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_f64_avx2_kernels_accuracy_and_edges() {
+        for &n in EDGE_LENS {
+            let a32 = gen_signal(n + 5, 0x8100 + n as u64);
+            let b32 = gen_signal(n + 7, 0x8200 + n as u64);
+            let a: Vec<f64> = a32.iter().map(|&v| v as f64).collect();
+            let b: Vec<f64> = b32.iter().map(|&v| v as f64).collect();
+            for off in 0..4 {
+                let got = fir_dot_f64(&a[off..off + n], &b[off + 1..off + 1 + n]);
+                let exp = fir_dot_scalar_f64(&a[off..off + n], &b[off + 1..off + 1 + n]);
+                assert!(
+                    (got - exp).abs() < 1e-12,
+                    "fir_dot_f64 mismatch n={n} off={off}: got={got} exp={exp}"
+                );
+            }
+
+            let mut re_avx: Vec<f64> = a[..n].to_vec();
+            let mut im_avx: Vec<f64> = b[..n].to_vec();
+            let mut re_ref = re_avx.clone();
+            let mut im_ref = im_avx.clone();
+            cmul_acc_f64(&mut re_avx, &mut im_avx, &a[1..1 + n], &b[1..1 + n], &a[2..2 + n], &b[2..2 + n]);
+            cmul_acc_scalar_f64(&mut re_ref, &mut im_ref, &a[1..1 + n], &b[1..1 + n], &a[2..2 + n], &b[2..2 + n]);
+            for k in 0..n {
+                assert!((re_avx[k] - re_ref[k]).abs() < 1e-12);
+                assert!((im_avx[k] - im_ref[k]).abs() < 1e-12);
+            }
+
+            let mut mid64 = vec![0.0f64; n];
+            let mut out32 = vec![0.0f32; n];
+            cvt_f32_to_f64(&a32[..n], &mut mid64);
+            cvt_f64_to_f32(&mid64, &mut out32);
+            assert_eq!(&a32[..n], &out32[..]);
+        }
+
+        let freqs = [82.0, 342.54, 1800.0, 5200.0];
+        let qs = [0.541196100146197, 2.2, 0.7071067811865476, 1.3065629648763766];
+        let mut coeffs = [[0.0f64; 4]; 4];
+        for c in 0..4 {
+            let g = (std::f64::consts::PI * freqs[c] / 48_000.0).tan();
+            let k = 1.0 / qs[c];
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            coeffs[0][c] = a1;
+            coeffs[1][c] = g * a1;
+            coeffs[2][c] = g * g * a1;
+            coeffs[3][c] = k;
+        }
+        let raw = gen_signal(256 * 4, 0x9999);
+        let in4: Vec<[f64; 4]> = raw
+            .chunks_exact(4)
+            .map(|c| [c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64])
+            .collect();
+        let mut lp_a = vec![[0.0f64; 4]; 256];
+        let mut bp_a = vec![[0.0f64; 4]; 256];
+        let mut hp_a = vec![[0.0f64; 4]; 256];
+        let mut st_a = [[0.01f64; 4], [-0.02f64; 4]];
+        let mut lp_r = lp_a.clone();
+        let mut bp_r = bp_a.clone();
+        let mut hp_r = hp_a.clone();
+        let mut st_r = st_a;
+        svf_bank4_f64(&in4, &mut lp_a, &mut bp_a, &mut hp_a, &coeffs, &mut st_a);
+        svf_bank4_scalar_f64(&in4, &mut lp_r, &mut bp_r, &mut hp_r, &coeffs, &mut st_r);
+        for t in 0..256 {
+            for c in 0..4 {
+                assert!((lp_a[t][c] - lp_r[t][c]).abs() < 1e-13);
+                assert!((bp_a[t][c] - bp_r[t][c]).abs() < 1e-13);
+                assert!((hp_a[t][c] - hp_r[t][c]).abs() < 1e-13);
+            }
         }
     }
 }
